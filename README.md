@@ -68,7 +68,8 @@ reopening; do not clear logs until it has been saved.
 
 Profile/Container failure summaries include diagnostic codes such as
 `GE-KC-001` (keychain VFS access), `GE-ARC-001` (manifest build/read),
-`GE-TGT-001` (target relaunched) or `GE-PROFILE-999` (uncategorised). Save
+`GE-TGT-001` (target relaunched), `GE-ID-001` (identity preflight / proc
+lookup) or `GE-PROFILE-999` (uncategorised). Save
 alerts show the code after `FAILED`; the complete human-readable reason and
 the final `[GE-STAGE-CAP-*]` / `[GE-STAGE-SAVE-*]` breadcrumb are in
 `gecko.log`. Include those lines when reporting a failure.

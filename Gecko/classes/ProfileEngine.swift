@@ -115,6 +115,7 @@ func geckoProfileDiagnosticCode(for errors: [String]) -> String {
         ("GE-SYS-001", ["system state capture failed", "system state archive incomplete", "system restore", "system state deletion failed", "system state reappeared"]),
         ("GE-CKY-001", ["cookie capture failed", "cookie archive was not written", "cookie restore", "cookie state changed", "cookie deletion failed", "cookies.json"]),
         ("GE-TCC-001", ["tcc capture failed", "tcc archive was not written", "tcc restore", "tcc state changed", "tcc deletion failed", "tcc.json"]),
+        ("GE-ID-001", ["lsd exact process identity", "identity applicability preflight", "identity archive preflight", "no current idfv identifier store", "mobilegestalt cache is not writable", "kernel access is not ready for identity", "idfv/idfa rotation"]),
         ("GE-MG-001", ["gestalt", "mobilegestalt"]),
         ("GE-IDFV-001", ["idfv", "idfa"]),
         ("GE-LD-001", ["launchd identity", "requires a reboot", "quarantined"]),
@@ -4275,6 +4276,7 @@ final class ProfileEngine {
             let lsdPID = "lsd".withCString { pid_by_name($0) }
             let lsdProcess = lsdPID > 0 ? procbypid(lsdPID) : 0
             let namedLSDProcess = "lsd".withCString { procbyname($0) }
+            log("identity preflight: procbypid(1)=\(procbypid(1) != 0) lsdPID=\(lsdPID) lsdProcess=0x\(String(lsdProcess, radix: 16)) namedLSD=0x\(String(namedLSDProcess, radix: 16))")
             if !processWalkerReady
                 || lsdPID <= 0
                 || lsdProcess == 0
