@@ -1,0 +1,143 @@
+//
+//  GeckoApp.swift
+//  gecko
+//
+//  Created by ruter on 23.03.26.
+//
+
+import SwiftUI
+import UniformTypeIdentifiers
+
+let g_isunsupported: Bool = isunsupported()
+
+extension UIDocumentPickerViewController {
+    @objc func fix_init(forOpeningContentTypes contentTypes: [UTType], asCopy: Bool) -> UIDocumentPickerViewController {
+        return fix_init(forOpeningContentTypes: contentTypes, asCopy: true)
+    }
+}
+
+@main
+struct GeckoApp: App {
+    @ObservedObject private var mgr = GeckoManager.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @State var showunsupported: Bool = false
+    @State private var selectedtab: Int = 0
+    private let keepalivekey = "keepalive"
+    @AppStorage("showfmintabs") private var showfmintabs: Bool = true
+    @AppStorage("selectedmethod") private var selectedmethod: method = .hybrid
+
+    init() {
+        // fix file picker
+        let fixMethod = class_getInstanceMethod(UIDocumentPickerViewController.self, #selector(UIDocumentPickerViewController.fix_init(forOpeningContentTypes:asCopy:)))!
+        let origMethod = class_getInstanceMethod(UIDocumentPickerViewController.self, #selector(UIDocumentPickerViewController.init(forOpeningContentTypes:asCopy:)))!
+        method_exchangeImplementations(origMethod, fixMethod)
+        
+        if UserDefaults.standard.string(forKey: "selectedmethod") == nil {
+            UserDefaults.standard.set(method.hybrid.rawValue, forKey: "selectedmethod")
+        }
+        
+        if g_isunsupported {
+            showunsupported = true
+        }
+        
+        if UserDefaults.standard.bool(forKey: keepalivekey) {
+            if !kaenabled {
+                toggleka()
+            }
+        }
+        
+        if g_isunsupported {
+            print("device may be unsupported")
+        } else {
+            print("device should be supported")
+        }
+        
+        globallogger.capture()
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            TabView(selection: $selectedtab) {
+                GeckoHomeView()
+                    .tabItem {
+                        Label("Home", systemImage: "house.fill")
+                    }
+                    .tag(0)
+
+                ContentView()
+                    .tabItem {
+                        Label("Tools", systemImage: "wrench.and.screwdriver.fill")
+                    }
+                    .tag(1)
+
+                SantanderView(startPath: "/")
+                    .tabItem {
+                        Label("Files", systemImage: "folder.fill")
+                    }
+                    .tag(2)
+
+                LogsView(logger: globallogger)
+                    .tabItem {
+                        Label("Logs", systemImage: "doc.text.fill")
+                    }
+                    .tag(3)
+            }
+            .tint(GeckoTheme.accent)
+            .overlay {
+                if mgr.showRespringView {
+                    respringview()
+                        .brightness(-1.0)
+                        .ignoresSafeArea()
+                }
+            }
+            .alert("Respring Failed", isPresented: Binding(
+                get: { mgr.respringError != nil },
+                set: { if !$0 { mgr.respringError = nil } }
+            )) {
+                Button("Retry IDFV Respring") {
+                    mgr.respring(reloadLaunchServices: true)
+                }
+                Button("OK", role: .cancel) { mgr.respringError = nil }
+            } message: {
+                Text(mgr.respringError ?? "LaunchServices could not be reloaded.")
+            }
+            .onAppear {
+                if g_isunsupported {
+                    showunsupported = true
+                }
+                
+                init_offsets()
+                offsets_init()
+                GeckoLocalServer.shared.start()
+            }
+            .onChange(of: scenePhase) { phase in
+                if phase == .inactive || phase == .background {
+                    if mgr.rcready {
+                        var bgTask: UIBackgroundTaskIdentifier = .invalid
+                        bgTask = UIApplication.shared.beginBackgroundTask(withName: "RemoteCallCleanup") {
+                            if bgTask != .invalid {
+                                UIApplication.shared.endBackgroundTask(bgTask)
+                                bgTask = .invalid
+                            }
+                        }
+                        
+                        mgr.rcdestroy {
+                            if bgTask != .invalid {
+                                UIApplication.shared.endBackgroundTask(bgTask)
+                                bgTask = .invalid
+                            }
+                        }
+                    }
+                    
+                    globallogger.stopcapture()
+                } else if phase == .active {
+                    globallogger.capture()
+                }
+            }
+            .alert(isPresented: $showunsupported) {
+                .init(title: Text("Unsupported"), message: Text("Gecko is currently not supported on this device. Possible reasons:\nYour device is newer than iOS 26.0.1\nYour device is older than iOS 17.0\nYour device has MIE\n\nGecko will probably not work."))
+            }
+            .preferredColorScheme(.dark)
+        }
+    }
+}
