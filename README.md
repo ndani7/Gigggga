@@ -74,6 +74,13 @@ alerts show the code after `FAILED`; the complete human-readable reason and
 the final `[GE-STAGE-CAP-*]` / `[GE-STAGE-SAVE-*]` breadcrumb are in
 `gecko.log`. Include those lines when reporting a failure.
 
+Save/switch performance: the manifest is still fully integrity-checked, but
+the archive is no longer hashed by a redundant confirmation pass. A save now
+does two full SHA-256 inventories instead of three; a container switch reuses
+the destination validation it already completed and does not re-hash the
+recovery snapshot. The remaining time is dominated by copying the app's data
+and by the intentional respring/sentinel waits.
+
 In the previous IPA, the Home **Run exploit** button only started DarkSword;
 it never started VFS. The workaround for that old IPA is Tools -> **Escape
 Sandbox** -> **Initialise Hybrid/VFS**. The fixed source now performs that

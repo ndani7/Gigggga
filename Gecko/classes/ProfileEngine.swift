@@ -5514,19 +5514,28 @@ final class ProfileEngine {
         dir: String,
         requireAuthenticatedSession: Bool,
         strictLiveApplicability: Bool,
+        manifestPreflightAlreadyPassed: Bool = false,
         preMutationFreshnessCheck: (() -> Bool)? = nil
     ) -> ProfileSwitchOutcome {
         var out = ProfileSwitchOutcome()
-        let strictPreflight = preflightProfileArchive(
-            target: target,
-            dir: dir,
-            requireAuthenticatedSession: requireAuthenticatedSession,
-            strictLiveApplicability: strictLiveApplicability
-        )
-        if !strictPreflight.isEmpty {
-            out.errors.append(contentsOf: strictPreflight)
-            log("switch aborted by manifest preflight: \(strictPreflight.joined(separator: "; "))")
-            return out
+        if !manifestPreflightAlreadyPassed {
+            let strictPreflight = preflightProfileArchive(
+                target: target,
+                dir: dir,
+                requireAuthenticatedSession: requireAuthenticatedSession,
+                strictLiveApplicability: strictLiveApplicability
+            )
+            if !strictPreflight.isEmpty {
+                out.errors.append(contentsOf: strictPreflight)
+                log("switch aborted by manifest preflight: \(strictPreflight.joined(separator: "; "))")
+                return out
+            }
+        } else {
+            // switchToProfile() hashed and validated this exact destination
+            // immediately before capturing the rollback snapshot. The profile
+            // directory is not touched in between; re-inventorying every file
+            // here only repeated a full SHA-256 pass and doubled switch time.
+            log("[GE-PERF] applyProfile: destination preflight reused (no second archive hash)")
         }
         var liveApplicabilityErrors: [String] = []
         log("=== switch '\(target.label)' → profile at \(dir) ===")
@@ -6138,18 +6147,11 @@ final class ProfileEngine {
             log("switch transaction: recovery capture failed; destination was not applied")
             return out
         }
-        let recoveryErrors = preflightProfileArchive(
-            target: target,
-            dir: recoveryDir,
-            requireAuthenticatedSession: false,
-            strictLiveApplicability: true
-        )
-        guard recoveryErrors.isEmpty else {
-            try? fm.removeItem(atPath: recoveryDir)
-            out.errors = recoveryErrors
-            log("switch transaction: recovery preflight failed; destination was not applied")
-            return out
-        }
+        // captureState() already ran preflightProfileArchive(strictLiveApplicability:
+        // true) on this recoveryDir after writing its manifest. Re-running it
+        // here repeated a second complete SHA-256 inventory while the target
+        // was already stopped. The sentinel check below still rejects any
+        // relaunch that happened during that validation.
 
         // The rollback capture is only trustworthy while the target has stayed
         // dead continuously.  Do not baseline away a relaunch observed while
@@ -6168,6 +6170,7 @@ final class ProfileEngine {
             dir: dir,
             requireAuthenticatedSession: true,
             strictLiveApplicability: true,
+            manifestPreflightAlreadyPassed: true,
             preMutationFreshnessCheck: {
                 transactionTargetSentinel.killCount() == destinationKillBaseline
             }

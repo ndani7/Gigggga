@@ -272,12 +272,13 @@ enum ProfileArchiveManifestStore {
                 "archive cannot be manifested: \(first.message)"
             )
         }
-        let confirmationInventory = try inventory(root: root)
-        guard confirmationInventory == entries else {
-            throw ProfileArchiveManifestError.filesystem(
-                "archive changed while its manifest was being constructed"
-            )
-        }
+        // Do not hash the whole archive a second time here. Every caller
+        // immediately runs ProfileArchiveManifestStore.validate(), which
+        // re-inventories and hashes the files again and compares them with the
+        // manifest just written. That validation is the confirmation pass.
+        // The old private confirmation doubled the SHA-256 work (on a 1.19 GB
+        // archive it alone was a full read of every byte) without adding a
+        // check the caller did not already perform.
         try write(manifest, to: root.appendingPathComponent(fileName, isDirectory: false))
         return manifest
     }
