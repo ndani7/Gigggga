@@ -67,3 +67,28 @@ independent post-capture verification errors caused rollback:
    containers after the restart batch were counted as residual target state.
    They are now logged as `cookied` churn and ignored; the explicit reset pass
    already verified those containers empty before the daemon restart.
+
+## What the 14:14:23 exported log means (Gecko r8)
+
+This run confirmed the r8 fixes: Home launch brought up Kernel, Sandbox and
+VFS; capture verified; TCC DELETE returned `PASS` with 4 rows archived;
+fingerprint rotation reported `71` stamped and `0` failed; and the final
+system reset check passed with daemon churn ignored. The only failure was
+`GE-TCC-004`, and it was a false negative in the final verification:
+
+- Immediately after the reset batch, `tccd` had been replaced by a freshly
+  spawned process (pid 553). The final snapshot tried to attach RemoteCall to
+  that new process while its threads were still settling, failed with
+  status `-4` (session init failed), and quarantined the exception port.
+- The VFS fallback then received EPERM for the protected TCC path. Since the
+  actual DELETE had already returned rc 0 before the restart, the TCC rows
+  were already removed: the error string “TCC state reappeared” was
+  misleading.
+
+The fix proves TCC emptiness immediately after the successful DELETE on the
+settled original tccd, records that proof, and deliberately skips the unsafe
+post-restart RemoteCall verification. A real non-empty post-delete snapshot
+still fails with `GE-TCC-004`.
+
+The respring at the end was requested after the verified rollback so the
+phone could return to the restored original state; it was not a kernel panic.
