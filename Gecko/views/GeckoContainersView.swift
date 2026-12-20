@@ -133,17 +133,12 @@ struct GeckoContainersView: View {
     }
 
     private func switchTo(_ container: GeckoContainer) {
-        guard !busy else { return }
-        guard mgr.vfsready else {
-            status = "Run the exploit first and wait for the kernel, sandbox and VFS to become ready."
-            return
-        }
+        guard !busy, mgr.vfsready else { return }
         // Resolve all steps on the main thread before the background work.
         var steps: [(ProfileTargetDef, SavedProfile)] = []
         for (app, profileID) in container.profiles {
             guard let target = ProfileTargets.all.first(where: { $0.label == app }),
-                  let profile = profiles.profiles.first(where: { $0.id == profileID }),
-                  profile.appLabel == target.label else {
+                  let profile = profiles.profiles.first(where: { $0.id == profileID }) else {
                 status = "Missing saved profile for \(app)"
                 return
             }
@@ -172,14 +167,10 @@ struct GeckoContainersView: View {
 
             var failure: String?
             for (target, profile) in steps {
-                // Always check in the live state first, even when the target
-                // container reuses the same profile id as the active one.
-                // Another container can share that profile, and the app may
-                // have refreshed credentials since the last snapshot.
-                if let active = profiles.activeProfile(app: target.label) {
+                if let active = profiles.activeProfile(app: target.label), active.id != profile.id {
                     let checkpoint = ProfileEngine.shared.checkpointProfile(target: target, dir: profiles.profileDir(active.id))
                     guard checkpoint.archiveVerified && checkpoint.verified && !checkpoint.requiresReboot else {
-                        failure = "Could not checkpoint the active \(target.label) profile [\(geckoProfileDiagnosticCode(for: checkpoint.errors))]"
+                        failure = "Could not checkpoint the active \(target.label) profile"
                         break
                     }
                     DispatchQueue.main.sync {
@@ -189,9 +180,7 @@ struct GeckoContainersView: View {
                 }
                 let outcome = ProfileEngine.shared.switchToProfile(target: target, dir: profiles.profileDir(profile.id))
                 guard outcome.verified && !outcome.requiresReboot else {
-                    let detail = outcome.errors.first.map { ": \($0)" } ?? ""
-                    let code = geckoProfileDiagnosticCode(for: outcome.errors)
-                    failure = "Could not switch \(target.label) [\(code)]\(detail)"
+                    failure = "Could not switch \(target.label)"
                     break
                 }
                 DispatchQueue.main.sync {
@@ -202,18 +191,10 @@ struct GeckoContainersView: View {
             DispatchQueue.main.async {
                 busy = false
                 if let failure {
-                    // Earlier apps may already have changed, so the previously
-                    // active container is no longer a truthful label.
-                    containers.setActive(nil)
                     status = failure
                 } else {
                     containers.setActive(container.id)
-                    status = "Switched to \(container.name). Respringing before apps are opened."
-                    // ProfileEngine reloads lsd/MobileGestalt itself, but the
-                    // running SpringBoard and apps still hold the old runtime
-                    // view. ProfilesView prompts for this step; a container
-                    // switch touches several apps, so do it automatically.
-                    mgr.respring()
+                    status = "Switched to \(container.name)"
                 }
             }
         }

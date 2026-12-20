@@ -12,6 +12,32 @@ import SwiftUI
 import SQLite3
 import Combine
 
+struct RunningActionOverlay: View {
+    let detail: String
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.32).ignoresSafeArea()
+            VStack(spacing: 12) {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .scaleEffect(1.15)
+                Text("Running...")
+                    .font(.headline)
+                if !detail.isEmpty && detail != "Running..." {
+                    Text(detail)
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                }
+            }
+            .padding(.horizontal, 28)
+            .padding(.vertical, 22)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        }
+        .allowsHitTesting(true)
+    }
+}
+
 // MARK: - App Picker
 
 struct ProfileAppPickerView: View {
@@ -19,7 +45,7 @@ struct ProfileAppPickerView: View {
 
     var body: some View {
         List {
-            ForEach(ProfileTargets.all, id: \.label) { target in
+            ForEach(ProfileTargets.effective(), id: \.label) { target in
                 NavigationLink {
                     ProfilesView(target: target)
                 } label: {
@@ -146,10 +172,14 @@ class ProfileStore: ObservableObject {
 
 struct ProfilesView: View {
     let target: ProfileTargetDef
+    let onNuke: ((Bool) -> Void)?
     @ObservedObject private var store = ProfileStore.shared
     @ObservedObject private var mgr = GeckoManager.shared
     @State private var busy = false
     @State private var busyLabel = ""
+    // The manager lease may belong to another view. A worker enters only after
+    // this ProfilesView has acquired its own lease through prepare().
+    @State private var ownsAppActionLease = false
     @State private var statusMsg: String?
     @State private var profileToDelete: SavedProfile?
     @State private var showDeleteConfirm = false
@@ -162,21 +192,26 @@ struct ProfilesView: View {
     @State private var showRenameDialog = false
     @State private var labelInput = ""
     @State private var showSaveDialog = false
+    @State private var showNukeConfirm = false
+    @State private var nukeWithAttest = false
     @State private var exportURL: URL?
     @State private var showRespringButton = false
 
     private let engine = ProfileEngine.shared
     private let failedStatusMessage = "FAILED - ERRORS IN LOG"
 
-    @discardableResult
+    init(target: ProfileTargetDef, onNuke: ((Bool) -> Void)? = nil) {
+        self.target = target
+        self.onNuke = onNuke
+    }
+
     private func logFailure(
         _ operation: String,
         errors: [String],
         rollbackErrors: [String] = [],
         recoveryPath: String? = nil
-    ) -> String {
-        let code = geckoProfileDiagnosticCode(for: errors + rollbackErrors)
-        globallogger.log("[profile] \(operation): FAILED [\(code)]")
+    ) {
+        globallogger.log("[profile] \(operation): FAILED")
         if errors.isEmpty {
             globallogger.log("[profile] \(operation) error: no detailed error was provided")
         } else {
@@ -192,7 +227,6 @@ struct ProfilesView: View {
         if let recoveryPath {
             globallogger.log("[profile] \(operation) recovery archive: \(recoveryPath)")
         }
-        return code
     }
 
     private var appProfiles: [SavedProfile] {
@@ -225,7 +259,7 @@ struct ProfilesView: View {
                             }
                         }
                     }
-                    .disabled(busy || !mgr.vfsready)
+                    .disabled(busy)
                 }
 
                 Button {
@@ -242,7 +276,26 @@ struct ProfilesView: View {
                         }
                     }
                 }
-                .disabled(busy || !mgr.vfsready)
+                .disabled(busy)
+
+                if onNuke != nil {
+                    Button(role: .destructive) {
+                        nukeWithAttest = false
+                        showNukeConfirm = true
+                    } label: {
+                        Label("Nuke App Identity", systemImage: "trash.circle.fill")
+                            .foregroundColor(.red)
+                    }
+                    .disabled(busy)
+                    Button(role: .destructive) {
+                        nukeWithAttest = true
+                        showNukeConfirm = true
+                    } label: {
+                        Label("Nuke App Identity App Attest", systemImage: "key.slash.fill")
+                            .foregroundColor(.red)
+                    }
+                    .disabled(busy)
+                }
             } header: {
                 Text("Current")
             } footer: {
@@ -291,7 +344,7 @@ struct ProfilesView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .tint(.green)
-                                    .disabled(busy || profile.isActive || !mgr.vfsready)
+                                    .disabled(busy || profile.isActive)
 
                                     Button {
                                         profileToRename = profile
@@ -341,6 +394,11 @@ struct ProfilesView: View {
         }
         .navigationTitle("\(target.label) Profiles")
         .navigationBarTitleDisplayMode(.inline)
+        .overlay {
+            if busy {
+                RunningActionOverlay(detail: busyLabel)
+            }
+        }
         .alert("Status", isPresented: .constant(statusMsg != nil)) {
             Button("OK") { statusMsg = nil }
             if showRespringButton {
@@ -382,6 +440,23 @@ struct ProfilesView: View {
         } message: {
             Text("Use this only while \(target.label) is logged into the account you want to preserve. The old snapshot is replaced only after the new capture verifies.")
         }
+        .confirmationDialog(
+            nukeWithAttest ? "Nuke \(target.label) + App Attest?" : "Nuke \(target.label)?",
+            isPresented: $showNukeConfirm,
+            titleVisibility: .visible
+        ) {
+            Button(
+                nukeWithAttest ? "Nuke \(target.label) identity + App Attest" : "Nuke \(target.label) identity",
+                role: .destructive
+            ) {
+                onNuke?(nukeWithAttest)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(nukeWithAttest
+                 ? "Wipes the signed scope, rotates the data-container UUID, and removes ALL App Attest identities on the device — every app's, not just \(target.label)'s. Each app regenerates and re-attests on next launch. Every deleted row is logged."
+                 : "Wipes the signed scope, rotates the data-container UUID to a fresh one, and clears the shared system stores covered by Nuke.")
+        }
         .confirmationDialog("Switch to this profile?", isPresented: $showSwitchConfirm, titleVisibility: .visible) {
             if let p = profileToSwitch {
                 Button("Switch to \"\(p.label)\" (nukes current state)", role: .destructive) {
@@ -414,12 +489,14 @@ struct ProfilesView: View {
                 ? "[profile] \(action) rejected: launchd RemoteCall is quarantined until reboot"
                 : "[profile] \(action) rejected: another identity operation is active or a respring is committed"
         )
-        DispatchQueue.main.async {
+        mgr.teardownAppAction { _, teardownError in
+            ownsAppActionLease = false
             busy = false
             showRespringButton = false
-            statusMsg = rebootRequired
+            let base = rebootRequired
                 ? launchdRebootRequiredMessage(action)
                 : "Cannot \(action): another identity operation is active or an IDFV respring is already committed."
+            statusMsg = teardownError.map { "\(base) Primitive cleanup also failed: \($0)" } ?? base
         }
     }
 
@@ -428,10 +505,11 @@ struct ProfilesView: View {
 
         let message = launchdRebootRequiredMessage(action)
         globallogger.log("[profile] \(action) rejected: launchd RemoteCall is quarantined until reboot")
-        DispatchQueue.main.async {
+        mgr.teardownAppAction { _, teardownError in
+            ownsAppActionLease = false
             busy = false
             showRespringButton = false
-            statusMsg = message
+            statusMsg = teardownError.map { "\(message) Primitive cleanup also failed: \($0)" } ?? message
         }
         return true
     }
@@ -440,7 +518,50 @@ struct ProfilesView: View {
         "Cannot \(action): the launchd identity reload is quarantined for this boot after an unsafe cleanup. A full device reboot is required; a respring is not sufficient."
     }
 
+    private func prepareForPrivilegedAction(
+        _ action: String,
+        runningLabel: String,
+        retry: @escaping () -> Void
+    ) {
+        busy = true
+        busyLabel = "Preparing..."
+        showRespringButton = false
+        mgr.prepareForAppAction { success, error in
+            guard success else {
+                // A concurrent rejection means this request never acquired
+                // the active lease. Leave the owning action's primitive alone.
+                if mgr.appActionLeaseActive {
+                    busy = false
+                    busyLabel = ""
+                    let message = error ?? "Another privileged app action is still active."
+                    globallogger.log("[profile] \(action) preparation failed: \(message)")
+                    statusMsg = "Cannot \(action): \(message)"
+                    return
+                }
+                mgr.teardownAppAction { _, teardownError in
+                    ownsAppActionLease = false
+                    busy = false
+                    busyLabel = ""
+                    let detail = [error, teardownError].compactMap { $0 }.joined(separator: " ")
+                    let message = detail.isEmpty ? "Primitive preparation failed." : detail
+                    globallogger.log("[profile] \(action) preparation failed: \(message)")
+                    statusMsg = "Cannot \(action): \(message)"
+                }
+                return
+            }
+            ownsAppActionLease = true
+            busyLabel = runningLabel
+            retry()
+        }
+    }
+
     private func saveCurrentState(label: String) {
+        guard ownsAppActionLease else {
+            prepareForPrivilegedAction("save the profile", runningLabel: "Saving...") {
+                saveCurrentState(label: label)
+            }
+            return
+        }
         guard !rejectLaunchdRemoteCallQuarantine("save the profile") else { return }
         guard mgr.reserveIDFVWorkflow() else {
             reportIdentityTransactionUnavailable("save the profile")
@@ -457,7 +578,9 @@ struct ProfilesView: View {
             let profileID = UUID().uuidString
             let dir = store.profileDir(profileID)
             let outcome = engine.saveProfile(target: target, dir: dir)
-            let failureCode: String? = outcome.verified ? nil : logFailure(
+            let teardownError = teardownAppActionSynchronously()
+            if !outcome.verified {
+                logFailure(
                     "save '\(label)' for \(target.label)",
                     errors: outcome.errors,
                     rollbackErrors: outcome.rollbackErrors,
@@ -465,6 +588,7 @@ struct ProfilesView: View {
                         ? dir
                         : nil
                 )
+            }
 
             let summary = "kc \(outcome.keychainCaptured) · files \(outcome.containerItems) · sys \(outcome.systemCaptured) · tcc \(outcome.tccCaptured)"
             let profile = SavedProfile(
@@ -476,6 +600,7 @@ struct ProfilesView: View {
             )
 
             DispatchQueue.main.async {
+                ownsAppActionLease = false
                 let rebootRequired = outcome.requiresReboot
                     || RemoteCall.launchdRemoteCallRequiresReboot()
                 if outcome.archiveVerified {
@@ -493,14 +618,17 @@ struct ProfilesView: View {
                     try? FileManager.default.removeItem(atPath: dir)
                 }
                 busy = false
-                showRespringButton = !rebootRequired && outcome.liveStateModified
+                showRespringButton = teardownError == nil && !rebootRequired && outcome.liveStateModified
                     && (outcome.verified || outcome.rollbackSucceeded)
-                if rebootRequired {
+                if let teardownError {
+                    statusMsg = "The profile action finished, but privileged cleanup failed: \(teardownError)"
+                } else if rebootRequired {
                     statusMsg = launchdRebootRequiredMessage("finish saving the profile")
                 } else if outcome.archiveVerified && outcome.verified {
                     statusMsg = """
                     Saved "\(label)":
                     Keychain: \(outcome.keychainCaptured) captured, \(outcome.keychainDeleted) deleted
+                    APN tokens: \(outcome.apnCaptured) archived
                     Containers: \(outcome.containersCaptured) (\(outcome.containerItems) items)
                     Signed scope: \(outcome.resolvedKeychainGroups) keychain groups · \(outcome.resolvedAppGroups) app groups
                     System: \(outcome.systemCaptured) · Cookies: \(outcome.cookiesCaptured) · TCC: \(outcome.tccCaptured)
@@ -508,7 +636,7 @@ struct ProfilesView: View {
                     Use Respring Now before opening \(target.label).
                     """
                 } else {
-                    statusMsg = failureCode.map { "\(failedStatusMessage) [\($0)]" } ?? failedStatusMessage
+                    statusMsg = failedStatusMessage
                 }
                 let state = outcome.verified
                     ? "saved and reset"
@@ -527,6 +655,12 @@ struct ProfilesView: View {
     // MARK: - Checkpoint active profile
 
     private func checkpointAndClear(_ profile: SavedProfile) {
+        guard ownsAppActionLease else {
+            prepareForPrivilegedAction("checkpoint the profile", runningLabel: "Checkpointing...") {
+                checkpointAndClear(profile)
+            }
+            return
+        }
         guard !rejectLaunchdRemoteCallQuarantine("checkpoint the profile") else { return }
         guard mgr.reserveIDFVWorkflow() else {
             reportIdentityTransactionUnavailable("checkpoint the profile")
@@ -542,6 +676,7 @@ struct ProfilesView: View {
             defer { mgr.endIDFVWorkflow() }
             let dir = store.profileDir(profile.id)
             let outcome = engine.checkpointProfile(target: target, dir: dir)
+            let teardownError = teardownAppActionSynchronously()
             if !(outcome.archiveVerified && outcome.verified) {
                 logFailure(
                     "checkpoint '\(profile.label)' for \(target.label)",
@@ -550,6 +685,7 @@ struct ProfilesView: View {
             }
 
             DispatchQueue.main.async {
+                ownsAppActionLease = false
                 let rebootRequired = outcome.requiresReboot
                     || RemoteCall.launchdRemoteCallRequiresReboot()
                 if outcome.archiveVerified && outcome.verified {
@@ -559,12 +695,15 @@ struct ProfilesView: View {
                 }
                 busy = false
                 showRespringButton = false
-                if rebootRequired {
+                if let teardownError {
+                    statusMsg = "The checkpoint finished, but privileged cleanup failed: \(teardownError)"
+                } else if rebootRequired {
                     statusMsg = launchdRebootRequiredMessage("finish checkpointing the profile")
                 } else if outcome.archiveVerified && outcome.verified {
                     statusMsg = """
                     Updated "\(profile.label)" with the current live state, verified the replacement, and cleared the active marker.
                     Keychain: \(outcome.keychainCaptured) rows
+                    APN tokens: \(outcome.apnCaptured) archived
                     Containers: \(outcome.containersCaptured) (\(outcome.containerItems) items)
                     The app was not reset; it is now safe to nuke it.
                     """
@@ -576,9 +715,15 @@ struct ProfilesView: View {
         }
     }
 
-    // MARK: - Switch (nuke without saving, then restore)
+    // MARK: - Switch (single transactional check-in, nuke, then restore)
 
     private func switchToProfile(_ profile: SavedProfile) {
+        guard ownsAppActionLease else {
+            prepareForPrivilegedAction("switch profiles", runningLabel: "Switching...") {
+                switchToProfile(profile)
+            }
+            return
+        }
         guard !rejectLaunchdRemoteCallQuarantine("switch profiles") else { return }
         guard mgr.reserveIDFVWorkflow() else {
             reportIdentityTransactionUnavailable("switch profiles")
@@ -594,38 +739,22 @@ struct ProfilesView: View {
                 return
             }
             defer { mgr.endIDFVWorkflow() }
-            // Check the current live credential back into its profile before
-            // leaving it. Instagram rotates online session credentials, so an
-            // immutable snapshot eventually becomes a server-rejected replay.
-            if let activeProfile, activeProfile.id != profile.id {
-                let checkpoint = engine.checkpointProfile(
-                    target: target,
-                    dir: store.profileDir(activeProfile.id)
-                )
-                guard checkpoint.archiveVerified && checkpoint.verified
-                        && !checkpoint.requiresReboot else {
-                    logFailure(
-                        "automatic check-in '\(activeProfile.label)' before switch to '\(profile.label)'",
-                        errors: checkpoint.errors
-                    )
-                    DispatchQueue.main.async {
-                        busy = false
-                        showRespringButton = false
-                        statusMsg = (checkpoint.requiresReboot
-                            || RemoteCall.launchdRemoteCallRequiresReboot())
-                            ? launchdRebootRequiredMessage("finish checking in the active profile")
-                            : failedStatusMessage
-                    }
-                    return
-                }
-                DispatchQueue.main.sync {
-                    store.recordCheckpoint(id: activeProfile.id, outcome: checkpoint)
-                    store.save()
-                }
-                globallogger.log("[profile] automatic check-in '\(activeProfile.label)' before switch: verified=true")
-            }
             let dir = store.profileDir(profile.id)
-            let outcome = engine.switchToProfile(target: target, dir: dir)
+            let checkInDir: String?
+            if let activeProfile, activeProfile.id != profile.id {
+                checkInDir = store.profileDir(activeProfile.id)
+            } else {
+                checkInDir = nil
+            }
+            // switchToProfile's transactional recovery capture is also the
+            // active profile's atomic check-in. This avoids capturing and
+            // hashing the same live state twice.
+            let outcome = engine.switchToProfile(
+                target: target,
+                dir: dir,
+                checkInDir: checkInDir
+            )
+            let teardownError = teardownAppActionSynchronously()
             if !outcome.verified {
                 logFailure(
                     "switch to '\(profile.label)' for \(target.label)",
@@ -636,8 +765,16 @@ struct ProfilesView: View {
             }
 
             DispatchQueue.main.async {
+                ownsAppActionLease = false
                 let rebootRequired = outcome.requiresReboot
                     || RemoteCall.launchdRemoteCallRequiresReboot()
+                if let activeProfile,
+                   activeProfile.id != profile.id,
+                   let checkIn = outcome.checkedInProfile {
+                    store.recordCheckpoint(id: activeProfile.id, outcome: checkIn)
+                    store.save()
+                    globallogger.log("[profile] automatic check-in '\(activeProfile.label)' before switch: verified=true (shared transaction capture)")
+                }
                 if outcome.verified {
                     store.setActive(id: profile.id)
                 } else if outcome.liveStateModified && !outcome.rollbackSucceeded {
@@ -645,14 +782,17 @@ struct ProfilesView: View {
                     store.save()
                 }
                 busy = false
-                showRespringButton = !rebootRequired && outcome.liveStateModified
+                showRespringButton = teardownError == nil && !rebootRequired && outcome.liveStateModified
                     && (outcome.verified || outcome.rollbackSucceeded)
-                if rebootRequired {
+                if let teardownError {
+                    statusMsg = "The profile switch finished, but privileged cleanup failed: \(teardownError)"
+                } else if rebootRequired {
                     statusMsg = launchdRebootRequiredMessage("finish switching profiles")
                 } else if outcome.verified {
                     statusMsg = """
                     Switched to "\(profile.label)":
                     Keychain: \(outcome.keychainRestored) rows restored
+                    APN tokens: \(outcome.apnRestored) restored\(outcome.apnRegistryReloaded ? "" : " (registry stale — fresh mint until apsd restarts)")
                     Containers: \(outcome.containerItems) items · System: \(outcome.systemRestored)
                     Signed scope: \(outcome.resolvedKeychainGroups) keychain groups · \(outcome.resolvedAppGroups) app groups
                     Cookies: \(outcome.cookiesRestored) · TCC: \(outcome.tccRestored)
@@ -667,6 +807,18 @@ struct ProfilesView: View {
                 globallogger.log("[profile] switched to '\(profile.label)' for \(target.label): kc=\(outcome.keychainRestored) items=\(outcome.containerItems) verified=\(outcome.verified)")
             }
         }
+    }
+
+    private func teardownAppActionSynchronously() -> String? {
+        precondition(!Thread.isMainThread)
+        let done = DispatchSemaphore(value: 0)
+        var teardownError: String?
+        mgr.teardownAppAction { success, error in
+            if !success { teardownError = error ?? "unknown teardown failure" }
+            done.signal()
+        }
+        done.wait()
+        return teardownError
     }
 
     // MARK: - Export

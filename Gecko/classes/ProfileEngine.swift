@@ -16,12 +16,26 @@ import UIKit
 import CryptoKit
 import Security
 
-// MARK: - Target definitions (mirrors ContentView.nukeTargets)
+// MARK: - Target definitions
 
-struct ProfileTargetDef {
+struct ProfileTargetDef: Codable {
     let label: String
     let keywords: [String]
     let groups: [String]
+
+    init(label: String, keywords: [String], groups: [String] = []) {
+        self.label = label
+        self.keywords = keywords
+        self.groups = groups
+    }
+}
+
+struct NukeAuthScope {
+    let bundleIdentifiers: [String]
+    let keychainGroups: [String]
+    let appGroupIdentifiers: [String]
+    let entitlementSources: Int
+    let discoveryComplete: Bool
 }
 
 enum ProfileTargets {
@@ -41,6 +55,77 @@ enum ProfileTargets {
         ProfileTargetDef(label: "Vinted", keywords: ["vinted"], groups: ["4Y2CNF6C99.com.vinted.keychain-group"]),
         ProfileTargetDef(label: "Meta", keywords: ["facebook", "messenger", "metaplatforms"], groups: ["group.com.facebook.family", "group.com.metaplatforms.family", "group.com.facebook.msysstorage"]),
     ]
+
+    // The built-in list plus every target added from "Your Installed Apps".
+    static func effective() -> [ProfileTargetDef] {
+        let custom = CustomTargetStore.load()
+        guard !custom.isEmpty else { return all }
+        return all + custom.filter { entry in
+            !all.contains { $0.label.caseInsensitiveCompare(entry.label) == .orderedSame }
+        }
+    }
+}
+
+// MARK: - Installed-app targets ("Your Installed Apps")
+
+enum CustomTargetStore {
+    static var fileURL: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("custom_targets.json")
+    }
+
+    // Over-broad tokens would make contains()-based keyword matching hit
+    // unrelated apps, so generic company-word components never become
+    // keywords.
+    private static let stopList: Set<String> = [
+        "app", "apps", "inc", "llc", "ltd", "co", "com", "ios", "mobile",
+        "software", "tech", "digital", "studio", "group", "the", "and",
+        "solution", "solutions", "dev", "devs", "lab", "labs",
+    ]
+
+    static func load() -> [ProfileTargetDef] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let targets = try? JSONDecoder().decode([ProfileTargetDef].self, from: data)
+        else { return [] }
+        return targets
+    }
+
+    static func save(_ targets: [ProfileTargetDef]) {
+        guard let data = try? JSONEncoder().encode(targets) else { return }
+        try? data.write(to: fileURL, options: .atomic)
+    }
+
+    static func add(_ target: ProfileTargetDef) {
+        var targets = load()
+        guard !targets.contains(where: { $0.label.caseInsensitiveCompare(target.label) == .orderedSame }) else { return }
+        targets.append(target)
+        save(targets)
+    }
+
+    static func remove(label: String) {
+        var targets = load()
+        targets.removeAll { $0.label.caseInsensitiveCompare(label) == .orderedSame }
+        save(targets)
+    }
+
+    // Derives a working target from an installed app. The display name and the
+    // distinctive bundle-id components drive keyword matching; the exact
+    // keychain groups and app groups are parsed from the app's real
+    // entitlements at action time by discoverAuthScope.
+    static func target(forInstalledApp bundleID: String, name: String) -> ProfileTargetDef {
+        let normalizedBundleID = bundleID.lowercased()
+        let components = normalizedBundleID.split(separator: ".").map(String.init)
+        var keywords = Set<String>([normalizedBundleID])
+        for component in components.dropFirst() where component.count >= 3 && !stopList.contains(component) {
+            keywords.insert(component)
+        }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let label = trimmedName.isEmpty ? (components.last ?? bundleID) : trimmedName
+        if label.count >= 3 && !stopList.contains(label.lowercased()) {
+            keywords.insert(label.lowercased())
+        }
+        return ProfileTargetDef(label: label, keywords: keywords.sorted(), groups: [])
+    }
 }
 
 // MARK: - Outcomes
@@ -49,6 +134,7 @@ struct ProfileSaveOutcome {
     var keychainCaptured = 0
     var keychainAuxCaptured = 0
     var keychainDeleted = 0
+    var apnCaptured = 0
     var containersCaptured = 0
     var containerItems = 0
     var systemCaptured = 0
@@ -72,6 +158,8 @@ struct ProfileSaveOutcome {
 struct ProfileSwitchOutcome {
     var keychainRestored = 0
     var keychainAuxRestored = 0
+    var apnRestored = 0
+    var apnRegistryReloaded = true
     var containerItems = 0
     var systemRestored = 0
     var tccRestored = 0
@@ -86,46 +174,9 @@ struct ProfileSwitchOutcome {
     var rollbackErrors: [String] = []
     var requiresReboot = false
     var targetRelaunches = 0
+    var checkedInProfile: ProfileSaveOutcome?
     var verified = false
     var errors: [String] = []
-}
-
-// Stable category codes for the long profile/save/switch error strings. These
-// make a pasted log actionable without having to read all surrounding lines.
-// Codes are diagnostic only: the original human-readable error is always kept.
-func geckoProfileDiagnosticCode(for errors: [String]) -> String {
-    let text = errors.joined(separator: " | ").lowercased()
-    let rules: [(String, [String])] = [
-        ("GE-KC-001", ["keychain database or live wal", "vfs access failed for database", "keychain database or live wal/shm"]),
-        ("GE-KC-002", ["keychain capture failed", "keychain snapshot predates", "no keychain credentials", "zero keychain credentials"]),
-        ("GE-KC-003", ["keychain capture lost", "keychain.json is corrupt", "keychain archive failed"]),
-        ("GE-KC-004", ["keychain schema could not be fingerprinted", "keychain schema", "keychain synchronization-state"]),
-        ("GE-KC-005", ["keychain sweep failed", "keychain restore did not preserve"]),
-        ("GE-KC-006", ["keychain service was unavailable", "keychain_access"]),
-        ("GE-ARC-001", ["manifest creation failed", "manifest was not written", "manifest read failed", "manifest.json"]),
-        ("GE-ARC-002", ["profile contains zero", "profile identity.json", "profile keychain.json", "profile cookies.json", "profile tcc.json"]),
-        ("GE-ARC-003", ["identity archive is empty", "profile mobilegestalt identity", "identity.json is missing", "identity archive contains"]),
-        ("GE-SCOPE-001", ["target application bundle not found", "no application container found"]),
-        ("GE-SCOPE-002", ["target signed entitlements could not be read", "entitlement"]),
-        ("GE-SCOPE-003", ["keychain access groups could not be resolved", "authentication scope"]),
-        ("GE-TGT-001", ["target relaunched"]),
-        ("GE-TGT-002", ["would not stay terminated", "would not stay dead"]),
-        ("GE-CNT-001", ["container capture incomplete", "restore incomplete", "restore write failed"]),
-        ("GE-CNT-002", ["container reset left", "container wipe left", "container state reappeared"]),
-        ("GE-SYS-001", ["system state capture failed", "system state archive incomplete", "system restore", "system state deletion failed", "system state reappeared"]),
-        ("GE-CKY-001", ["cookie capture failed", "cookie archive was not written", "cookie restore", "cookie state changed", "cookie deletion failed", "cookies.json"]),
-        ("GE-TCC-001", ["tcc capture failed", "tcc archive was not written", "tcc restore", "tcc state changed", "tcc deletion failed", "tcc.json"]),
-        ("GE-ID-001", ["lsd exact process identity", "identity applicability preflight", "identity archive preflight", "no current idfv identifier store", "mobilegestalt cache is not writable", "kernel access is not ready for identity", "idfv/idfa rotation"]),
-        ("GE-MG-001", ["gestalt", "mobilegestalt"]),
-        ("GE-IDFV-001", ["idfv", "idfa"]),
-        ("GE-LD-001", ["launchd identity", "requires a reboot", "quarantined"]),
-        ("GE-RB-001", ["rollback"]),
-        ("GE-FS-001", ["insufficient storage", "storage could not be measured", "profile directory create", "directory create"]),
-    ]
-    for (code, needles) in rules where needles.contains(where: { text.contains($0) }) {
-        return code
-    }
-    return "GE-PROFILE-999"
 }
 
 private struct ArchivedProfileIdentity: Decodable {
@@ -155,38 +206,6 @@ final class ProfileEngine {
     ]
     private let mgPath = "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
 
-    private func isVolatileContainerRelativePath(_ relativePath: String) -> Bool {
-        let components = relativePath.split(separator: "/", omittingEmptySubsequences: true)
-        guard components.count == 2, components[0].lowercased() == "documents" else {
-            return false
-        }
-        let name = components[1].lowercased()
-        if name == "current_app_state" { return true }
-        guard name.hasPrefix("time_in_app_") else { return false }
-        return name.hasSuffix(".db-wal")
-            || name.hasSuffix(".db-shm")
-            || name.hasSuffix(".db-journal")
-    }
-
-    private func relativeContainerPath(_ path: String, root: String) -> String? {
-        if path == root { return "" }
-        guard path.hasPrefix(root + "/") else { return nil }
-        return String(path.dropFirst(root.count + 1))
-    }
-
-    @discardableResult
-    private func pruneVolatileContainerEntries(at root: String) -> Int {
-        let documents = "\(root)/Documents"
-        guard let names = listDir(documents) else { return 0 }
-        var removed = 0
-        for name in names {
-            let relativePath = "Documents/\(name)"
-            guard isVolatileContainerRelativePath(relativePath) else { continue }
-            if removeItem("\(documents)/\(name)") { removed += 1 }
-        }
-        return removed
-    }
-
     // Items still missing at dst after copyTree's tiers (see copyTree) —
     // the restore path uses this for a dst-side open+retry pass.
     private(set) var lastCopyFailed: [(path: String, reason: String)] = []
@@ -201,6 +220,22 @@ final class ProfileEngine {
     private var preparedKeychainPath: String?
     private var preparedKeychainWritable = false
     private var lastKeychainAccessFailure: String?
+    private(set) var lastAPNCaptureSucceeded = true
+    private(set) var lastAPNSweepSucceeded = true
+    private(set) var lastAPNRestoreSucceeded = true
+    private(set) var lastAPNRegistryReloaded = true
+    // Container registration identifiers are immutable for the lifetime of an
+    // MCM allocation. Cache parsed plist results behind an inode/size/time
+    // fingerprint so the settled verification pass performs cheap lstat calls
+    // instead of reparsing ~1,000 metadata plists. Reinstall/re-registration
+    // changes the fingerprint and forces a fresh read.
+    private let containerMetadataCacheLock = NSLock()
+    private var containerMetadataCache: [String: (fingerprint: String, identifier: String)] = [:]
+    private(set) var lastContainerScanSucceeded = true
+    // Updated by currentSystemRoots(). Callers fail closed when a container
+    // family exists but cannot be enumerated, or when duplicate registrations
+    // would otherwise collide in one archive label.
+    private var lastSystemRootDiscoverySucceeded = true
 
     // Daemons that recreate files mid-wipe — the ENOTEMPTY treadmill that
     // makes uid-501 0777 dirs refuse to delete. NOTE: cacheDelete's
@@ -208,6 +243,20 @@ final class ProfileEngine {
     // by duetexpertd. They respawn fast, so container wipes run under a
     // sentinel that keeps them down for the whole window.
     private let churnDaemons = ["cloudd", "bird", "nsurlsessiond", "deleted", "duetexpertd"]
+    // Protected cache owners that reject Gecko's uid-501 SIGKILL. Profile
+    // mutation stages all on-disk changes first, then invalidates these exact
+    // old processes in the same short launchd RemoteCall session as lsd.
+    private let protectedCacheDaemons = [
+        "securityd", "apsd", "containermanagerd", "cfprefsd",
+        "usernoted", "cookied", "tccd", "locationd",
+        "splashboardd", "pasted",
+    ]
+
+    // TCC handling is now enabled through the tccd RemoteCall path: SQL
+    // executes in tccd's own process context (same dyld shared cache
+    // addresses), bypassing gecko's sandbox entirely. The legacy direct-access
+    // path remains as a fallback. Flip to true to disable all TCC handling.
+    static let tccHandlingDisabled = false
 
     private func killChurnDaemons() {
         for name in churnDaemons { killDaemon(name) }
@@ -219,6 +268,7 @@ final class ProfileEngine {
 
     private final class SentinelStopBox {
         private let lock = NSLock()
+        private let wake = DispatchSemaphore(value: 0)
         private var stopped = false
 
         func shouldStop() -> Bool {
@@ -231,6 +281,12 @@ final class ProfileEngine {
             lock.lock()
             stopped = true
             lock.unlock()
+            wake.signal()
+        }
+
+        func waitForStop(timeout: DispatchTimeInterval) -> Bool {
+            if shouldStop() { return true }
+            return wake.wait(timeout: .now() + timeout) == .success
         }
     }
 
@@ -295,7 +351,7 @@ final class ProfileEngine {
         }
     }
 
-    // Re-kills the churn set every 200 ms until the returned closure runs —
+    // Re-kills the churn set every 500 ms until the returned closure runs —
     // a respawned daemon can't resurrect files if it never lives long
     // enough to write them. Silent (no per-kill logging).
     func startChurnSentinel() -> () -> Void {
@@ -306,7 +362,7 @@ final class ProfileEngine {
             defer { finished.leave() }
             while !box.shouldStop() {
                 for name in self.churnDaemons { self.silentlyKillIfRunning(name) }
-                Thread.sleep(forTimeInterval: 0.2)
+                if box.waitForStop(timeout: .milliseconds(500)) { break }
             }
         }
         return {
@@ -370,8 +426,11 @@ final class ProfileEngine {
             log("kill \(name): not running")
             return false
         }
+        // Fast staging signal. Root/_wireless jobs can reject this uid-501
+        // signal; profile mutation later includes every required survivor in
+        // its single exit-proven protected-daemon launchd batch.
         let ok = kill(pid, SIGKILL) == 0
-        log("kill \(name)(\(pid)): \(ok ? "flushed" : "FAILED errno=\(errno)")")
+        log("kill \(name)(\(pid)): \(ok ? "flushed" : "direct denied errno=\(errno) (shared protected-daemon batch owns exit proof)")")
         // SIGKILL delivery is immediate; the short settle just keeps a
         // respawned daemon from rewriting state inside our window.
         if ok { usleep(30_000) }
@@ -479,6 +538,53 @@ final class ProfileEngine {
         return nil
     }
 
+    // Fallback for "Your Installed Apps" when LSApplicationWorkspace refuses
+    // the query from this sandbox: walks the bundle-container root with kernel
+    // access and reads each .app's Info.plist directly. Apple applications
+    // (stock apps and their App Store updates, which also land in this root)
+    // and this process are excluded. The caller must have prepared the
+    // primitive; nothing here mutates any state.
+    func discoverInstalledAppsPrivileged() -> [(bundleID: String, name: String)] {
+        let selfBundleID = Bundle.main.bundleIdentifier ?? ""
+        var results: [(bundleID: String, name: String)] = []
+        var seen = Set<String>()
+
+        func readInfoPlist(_ path: String) -> NSDictionary? {
+            if let info = NSDictionary(contentsOfFile: path) { return info }
+            guard vfs_make_accessible(path, false) == 0 else { return nil }
+            return NSDictionary(contentsOfFile: path)
+        }
+
+        for root in ["/private/var/containers/Bundle/Application"] {
+            guard let uuids = listDir(root) else {
+                log("installed-apps: bundle container root is unreadable: \(root)")
+                continue
+            }
+            for uuid in uuids {
+                let parent = "\(root)/\(uuid)"
+                guard let entries = listDir(parent) else { continue }
+                for entry in entries where entry.hasSuffix(".app") {
+                    let infoPath = "\(parent)/\(entry)/Info.plist"
+                    guard let info = readInfoPlist(infoPath),
+                          let bundleID = info["CFBundleIdentifier"] as? String,
+                          !bundleID.isEmpty else {
+                        log("installed-apps: unreadable or invalid bundle at \(parent)/\(entry)")
+                        continue
+                    }
+                    if bundleID.hasPrefix("com.apple.") { continue }
+                    if !selfBundleID.isEmpty,
+                       selfBundleID.caseInsensitiveCompare(bundleID) == .orderedSame { continue }
+                    guard seen.insert(bundleID).inserted else { continue }
+                    let display = (info["CFBundleDisplayName"] as? String)
+                        ?? (info["CFBundleName"] as? String) ?? ""
+                    results.append((bundleID: bundleID, name: display.isEmpty ? bundleID : display))
+                }
+            }
+        }
+        log("installed-apps: privileged scan found \(results.count) user-installed app(s)")
+        return results.sorted { $0.name.caseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
     @discardableResult
     func openTree(_ path: String, depth: Int = 0) -> Int {
         if depth > 12 { return 0 }
@@ -512,6 +618,12 @@ final class ProfileEngine {
 
     @discardableResult
     func removeItem(_ path: String) -> Bool {
+        // Already-gone is success, not escalation. Restores pre-clean every
+        // archived destination right after the switch-nuke emptied those
+        // roots; paying the full privileged ladder per non-existent entry
+        // (grants + vnode walks + sleeps, twice per path alias) turned the
+        // apply phase into minutes of no-op kernel work.
+        if pathIsAbsent(path) { return true }
         // Fast path first: once the tree is opened, most items delete via
         // plain FileManager. Escalation (warmpath + vnode patch per file —
         // an opendir + sibling-stat storm) only fires on failure. This is
@@ -539,7 +651,19 @@ final class ProfileEngine {
         return pathVariants(for: path).allSatisfy { candidate in
             var status = stat()
             guard lstat(candidate, &status) != 0 else { return false }
-            return errno == ENOENT
+            let code = errno
+            return code == ENOENT || code == ENOTDIR
+        }
+    }
+
+    // Only a real missing-path result is clean. EACCES/EPERM/EIO and other
+    // lookup failures must remain visible to the caller as an incomplete wipe.
+    private func pathIsAbsent(_ path: String) -> Bool {
+        pathVariants(for: path).allSatisfy { candidate in
+            var status = stat()
+            if lstat(candidate, &status) == 0 { return false }
+            let code = errno
+            return code == ENOENT || code == ENOTDIR
         }
     }
 
@@ -674,7 +798,8 @@ final class ProfileEngine {
     }
 
     // Recursive copy with source escalation; handles dirs, files, symlinks.
-    // dst is the exact target path (not a parent). Returns item count.
+    // dst is the exact target path (not a parent). Returns copy work units;
+    // exact payload counts come from the cryptographic manifest.
     // Tiers, cheapest first: (1) one native recursive copy of the whole
     // subtree; (2) a PARALLEL native walk — dirs fan out, files copy with
     // bounded I/O concurrency, failures are collected (no kernel ops, no
@@ -726,7 +851,9 @@ final class ProfileEngine {
         let dstPreExisted = lstat(dst, &dstSt) == 0
         do {
             try fm.copyItem(atPath: src, toPath: dst)
-            return countFiles(dst)
+            // The manifest supplies the exact file count later. Avoid walking
+            // an APFS-cloned tree merely to produce progress statistics.
+            return 1
         } catch {
             // partial copy possible — clear it, but ONLY if we created dst:
             // when dst pre-existed (container restore) copyItem threw up
@@ -750,18 +877,18 @@ final class ProfileEngine {
                 if let first = group.first { log("copyTree:   e.g. \(first.path)") }
             }
             count += escalateFailures(run.failed, root: src, dst: dst)
-            // Anything that STILL EXISTS at src but is missing at dst after
-            // the escalation ladder is a real refusal. Paths that vanished
-            // while a cache/WAL was being checkpointed were already handled
-            // above and must not poison lastCopyFailed: the old filter looked
-            // only at dst, so a completely captured 3583/3583 archive could
-            // still be rejected by hundreds of stale ENOENT entries.
-            lastCopyFailed = run.failed.filter { f in
+            // Exact profiles cannot silently omit a file that vanished during
+            // capture. Keep that condition as an unresolved failure; daemon
+            // quiescence should make it exceptional and the caller will reject
+            // the snapshot instead of creating a partial profile.
+            lastCopyFailed = run.failed.compactMap { f in
                 var srcSt = stat()
-                guard lstat(f.path, &srcSt) == 0 else { return false }
+                guard lstat(f.path, &srcSt) == 0 else {
+                    return (path: f.path, reason: "source vanished during exact copy")
+                }
                 let rel = String(f.path.dropFirst(src.count))
                 var fst = stat()
-                return lstat(dst + rel, &fst) != 0
+                return lstat(dst + rel, &fst) != 0 ? f : nil
             }
         }
         return count
@@ -785,37 +912,26 @@ final class ProfileEngine {
                 if lstat(destination, &existing) == 0 { _ = removeItem(destination) }
             }
             copied += copyTree(src: "\(src)/\(entry)", dst: destination)
-            unresolved.append(contentsOf: lastCopyFailed.filter { failure in
-                guard let relativePath = relativeContainerPath(failure.path, root: src) else {
-                    return true
-                }
-                return !isVolatileContainerRelativePath(relativePath)
-            })
+            unresolved.append(contentsOf: lastCopyFailed)
         }
         lastCopyFailed = unresolved
         return copied
     }
 
-    private func containerPayloadFileCount(_ path: String) -> Int {
-        func countEntries(at current: String, relativePrefix: String) -> Int {
-            guard let entries = listDir(current) else { return 0 }
-            var count = 0
-            for entry in entries {
-                if relativePrefix.isEmpty, essentialNames.contains(entry) { continue }
-                let relativePath = relativePrefix.isEmpty ? entry : "\(relativePrefix)/\(entry)"
-                if isVolatileContainerRelativePath(relativePath) { continue }
-                let item = "\(current)/\(entry)"
-                var status = stat()
-                guard lstat(item, &status) == 0 else { continue }
-                if (status.st_mode & S_IFMT) == S_IFDIR {
-                    count += countEntries(at: item, relativePrefix: relativePath)
-                } else {
-                    count += 1
-                }
+    // Exact reporting comes from the already-built manifest instead of an
+    // extra recursive filesystem walk after every copy. Registration metadata
+    // is excluded to preserve the outcome's existing payload-item semantics.
+    private func manifestedContainerItemCount(_ manifest: ProfileArchiveManifest) -> Int {
+        manifest.entries.reduce(into: 0) { count, entry in
+            guard entry.kind != .directory,
+                  entry.relativePath.hasPrefix("containers/") else { return }
+            let components = entry.relativePath.split(separator: "/", omittingEmptySubsequences: true)
+            if components.count == 4,
+               essentialNames.contains(String(components[3])) {
+                return
             }
-            return count
+            count += 1
         }
-        return countEntries(at: path, relativePrefix: "")
     }
 
     // Serial escalation for the collected failures. Vanished items are
@@ -834,7 +950,18 @@ final class ProfileEngine {
             var vanished = 0
             for f in items {
                 var st = stat()
-                if lstat(f.path, &st) == 0 { live.append(f) } else { vanished += 1 }
+                if lstat(f.path, &st) == 0 {
+                    live.append(f)
+                } else {
+                    let code = errno
+                    if code == ENOENT || code == ENOTDIR {
+                        vanished += 1
+                    } else {
+                        // Keep permission/I/O failures in the escalation set.
+                        live.append(f)
+                        log("copyTree: lookup failed errno=\(code) for \(f.path); escalating")
+                    }
+                }
             }
             if vanished > 0 { log("copyTree: \(vanished) item(s) vanished mid-run — skipped") }
             guard !live.isEmpty else { continue }
@@ -850,12 +977,7 @@ final class ProfileEngine {
                         let rel = String(f.path.dropFirst(root.count))
                         let d = dst + rel
                         if (try? fm.copyItem(atPath: f.path, toPath: d)) != nil {
-                            var st = stat()
-                            if lstat(f.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
-                                count += countFiles(d)
-                            } else {
-                                count += 1
-                            }
+                            count += 1
                         } else {
                             _ = removeItem(d)
                             count += copyTreeEscalated(src: f.path, dst: d)
@@ -1035,30 +1157,13 @@ final class ProfileEngine {
         for item in items {
             let c = "\(src)/\(item)", d = "\(dst)/\(item)"
             if (try? fm.copyItem(atPath: c, toPath: d)) != nil {
-                var cst = stat()
-                if lstat(c, &cst) == 0, (cst.st_mode & S_IFMT) == S_IFDIR {
-                    count += countFiles(d)
-                } else {
-                    count += 1
-                }
+                count += 1
             } else {
                 _ = removeItem(d)
                 count += copyTreeEscalated(src: c, dst: d)
             }
         }
         return count
-    }
-
-    // Non-directory item count under path (matches copyTree's per-item
-    // counting, symlinks included) using only userspace calls.
-    private func countFiles(_ path: String) -> Int {
-        guard let en = fm.enumerator(atPath: path) else { return 0 }
-        var n = 0
-        while let rel = en.nextObject() as? String {
-            var st = stat()
-            if lstat("\(path)/\(rel)", &st) == 0, (st.st_mode & S_IFMT) != S_IFDIR { n += 1 }
-        }
-        return n
     }
 
     // Everything inside the kept skeleton directories plus every
@@ -1071,11 +1176,7 @@ final class ProfileEngine {
             let p = "\(path)/\(entry)"
             if skeletonDirs.contains(entry) {
                 if let en = fm.enumerator(atPath: p) {
-                    while let relativePath = en.nextObject() as? String {
-                        if !isVolatileContainerRelativePath("\(entry)/\(relativePath)") {
-                            total += 1
-                        }
-                    }
+                    while en.nextObject() != nil { total += 1 }
                 } else {
                     total += 1
                 }
@@ -1097,8 +1198,27 @@ final class ProfileEngine {
             "\(containerPath)/.com.apple.mobile_container_manager/metadata.plist",
         ]
         for metaPath in metaPaths {
+            var metadataStatus = stat()
+            let hasStatus = lstat(metaPath, &metadataStatus) == 0
+            let fingerprint = hasStatus
+                ? "\(metadataStatus.st_ino):\(metadataStatus.st_size):\(metadataStatus.st_mtimespec.tv_sec):\(metadataStatus.st_mtimespec.tv_nsec):\(metadataStatus.st_ctimespec.tv_sec):\(metadataStatus.st_ctimespec.tv_nsec)"
+                : nil
+            if let fingerprint {
+                containerMetadataCacheLock.lock()
+                let cached = containerMetadataCache[metaPath]
+                containerMetadataCacheLock.unlock()
+                if cached?.fingerprint == fingerprint { return cached?.identifier }
+            }
+            func remember(_ identifier: String) -> String {
+                if let fingerprint {
+                    containerMetadataCacheLock.lock()
+                    containerMetadataCache[metaPath] = (fingerprint, identifier)
+                    containerMetadataCacheLock.unlock()
+                }
+                return identifier
+            }
             if let dict = NSDictionary(contentsOfFile: metaPath),
-               let bid = dict["MCMMetadataIdentifier"] as? String { return bid }
+               let bid = dict["MCMMetadataIdentifier"] as? String { return remember(bid) }
             let fd = open(metaPath, O_RDONLY)
             guard fd >= 0 else { continue }
             defer { close(fd) }
@@ -1110,12 +1230,31 @@ final class ProfileEngine {
             guard n > 0 else { continue }
             let data = Data(buf.prefix(n))
             if let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary,
-               let bid = dict["MCMMetadataIdentifier"] as? String { return bid }
+               let bid = dict["MCMMetadataIdentifier"] as? String { return remember(bid) }
         }
         if mgr.vfsready, let data = mgr.vfsread(path: metaPaths[0], maxSize: 64 * 1024),
            let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary,
            let bid = dict["MCMMetadataIdentifier"] as? String { return bid }
         return nil
+    }
+
+    // nil means at least one metadata lookup failed for a reason other than a
+    // missing path. false means metadata exists (and may be malformed).
+    private func containerMetadataIsAbsent(_ containerPath: String) -> Bool? {
+        var allAbsent = true
+        for metaPath in [
+            "\(containerPath)/.com.apple.mobile_container_manager.metadata.plist",
+            "\(containerPath)/.com.apple.mobile_container_manager/metadata.plist",
+        ] {
+            var status = stat()
+            if lstat(metaPath, &status) == 0 {
+                allAbsent = false
+                continue
+            }
+            let code = errno
+            if code != ENOENT && code != ENOTDIR { return nil }
+        }
+        return allAbsent
     }
 
     // Registration metadata can die in a botched run; when both the live
@@ -1156,12 +1295,30 @@ final class ProfileEngine {
         )
     }
 
+    // Public bridge for Nuke's container-UUID rotation (phase 085): after the
+    // directory rename, re-stamp the registration plist so MCMMetadataUUID
+    // equals the NEW directory UUID while the bundle-id binding and the rest
+    // of the recorded metadata stay intact (live-proven on the Reddit
+    // migration).
+    func rotateRegistrationMetadata(identifier: String, containerPath: String) -> Bool {
+        let donor = "\(containerPath)/.com.apple.mobile_container_manager.metadata.plist"
+        // Native stat FIRST: it populates the kernel name cache for the
+        // freshly-renamed path components, so the VFS resolver underneath
+        // vfs_make_accessible can actually resolve them — otherwise the
+        // tracked permission record can never be re-resolved at restore
+        // time (the "slot could not be re-resolved" failure that cascades
+        // into skipping the identity batch).
+        var st = stat()
+        guard lstat(donor, &st) == 0 else { return false }
+        _ = vfs_make_accessible(donor, true)
+        return writeRegistrationMetadata(from: donor, to: containerPath, identifier: identifier)
+    }
+
     private func registrationMetadataIsValid(
         _ containerPath: String,
         identifier: String
     ) -> Bool {
-        readBundleID(containerPath) == identifier
-    }
+        readBundleID(containerPath) == identifier    }
 
     private func repairRegistrationMetadata(_ containerPath: String, identifier: String) -> Bool {
         let root = "/var/mobile/Containers/Data/Application"
@@ -1212,19 +1369,38 @@ final class ProfileEngine {
         appIdentifiers: Set<String> = [],
         groupIdentifiers: Set<String> = []
     ) -> [MatchedContainer] {
+        var scanSucceeded = true
         func scanRoots(_ roots: [String], isGroup: Bool, exact: Set<String>) -> [MatchedContainer] {
             var out: [MatchedContainer] = []
+            let exactLower = Set(exact.map { $0.lowercased() })
+            var enumeratedFamily = false
             for root in roots {
                 guard let uuids = listDir(root) else { continue }
+                enumeratedFamily = true
                 for uuid in uuids {
                     let cp = "\(root)/\(uuid)"
-                    guard let identifier = readBundleID(cp) else { continue }
+                    guard let identifier = readBundleID(cp) else {
+                        // Unregistered stale directories may legitimately have
+                        // no metadata. Existing, malformed, or unreadable MCM
+                        // metadata makes coverage unknowable and fails closed.
+                        if containerMetadataIsAbsent(cp) != true {
+                            scanSucceeded = false
+                            log("container scan: registration metadata unreadable for \(cp)")
+                        }
+                        continue
+                    }
                     let lower = identifier.lowercased()
-                    if exact.contains(identifier) || keywords.contains(where: { lower.contains($0) }) {
+                    if exactLower.contains(lower) || keywords.contains(where: { lower.contains($0) }) {
                         out.append(MatchedContainer(path: cp, identifier: identifier, isGroup: isGroup))
                     }
                 }
-                if !out.isEmpty { break }
+                // Remaining roots are /var aliases of the family already
+                // enumerated. Avoid reparsing every metadata plist.
+                break
+            }
+            if !enumeratedFamily, !roots.allSatisfy({ pathIsAbsent($0) }) {
+                scanSucceeded = false
+                log("container scan: family could not be enumerated at \(roots.joined(separator: ", "))")
             }
             return out
         }
@@ -1243,7 +1419,17 @@ final class ProfileEngine {
             "/var/mobile/Containers/Data/PluginKitPlugin",
             "/private/var/mobile/Containers/Data/PluginKitPlugin",
         ], isGroup: false, exact: appIdentifiers)
-        return apps + plugins + groups
+        let combined = apps + plugins + groups
+        var seenKeys = Set<String>()
+        for container in combined {
+            let key = "\(container.isGroup ? "group" : "app"):\(container.identifier.lowercased())"
+            if !seenKeys.insert(key).inserted {
+                scanSucceeded = false
+                log("container scan: duplicate registration for \(container.identifier)")
+            }
+        }
+        lastContainerScanSucceeded = scanSucceeded
+        return combined
     }
 
     // Empties a container but keeps registration metadata + skeleton dirs
@@ -1253,35 +1439,71 @@ final class ProfileEngine {
     // can't even be listed — openTree's per-dir vnode patch runs ONCE and a
     // second pass finishes the job. Identical end state to opening the tree
     // up front, without the per-run kernel-op storm.
+    // Shared state for one parallel wipe run — mirrors NativeCopyRun.
+    private final class ParallelWipeRun {
+        let slots = DispatchSemaphore(value: 50)
+        let group = DispatchGroup()
+        let queue = DispatchQueue(label: "gecko.profile.wipe", qos: .userInitiated, attributes: .concurrent)
+        let lock = NSLock()
+        var removed = 0
+        var failed: [(path: String, errno: Int32)] = []
+    }
+
+    // Parallel native-only deletion. Pure FileManager.removeItem — no VFS,
+    // no escalation (those stay serial on the survivor list). A path whose
+    // removal throws is collected for the escalation ladder below.
+    private func parallelWipeSweep(_ paths: [String], run: ParallelWipeRun) {
+        for path in paths {
+            run.group.enter()
+            run.queue.async {
+                run.slots.wait()
+                if (try? self.fm.removeItem(atPath: path)) != nil {
+                    run.lock.lock()
+                    run.removed += 1
+                    run.lock.unlock()
+                } else {
+                    let e = errno
+                    run.lock.lock()
+                    run.failed.append((path, e))
+                    run.lock.unlock()
+                }
+                run.slots.signal()
+                run.group.leave()
+            }
+        }
+        run.group.wait()
+    }
+
     @discardableResult
     func wipeContainer(_ path: String) -> Int {
-        var removed = 0
-
-        func sweepPass() -> [String] {
-            var survivors: [String] = []
-            for dir in skeletonDirs {
-                let dirPath = "\(path)/\(dir)"
-                guard let items = listDir(dirPath) else {
-                    survivors.append(dirPath) // unlistable — needs escalation
-                    continue
-                }
-                for item in items {
-                    let p = "\(dirPath)/\(item)"
-                    if removeItem(p) { removed += 1 } else { survivors.append(p) }
-                }
+        // Discovery stays serial and identical to the original sweepPass:
+        // unlistable dirs go straight to escalation; everything else becomes
+        // the work list for the parallel native sweep.
+        var work: [String] = []
+        var unlistable: [String] = []
+        for dir in skeletonDirs {
+            let dirPath = "\(path)/\(dir)"
+            if pathIsAbsent(dirPath) { continue }
+            guard let items = listDir(dirPath) else {
+                unlistable.append(dirPath) // unlistable — needs escalation
+                continue
             }
-            if let top = listDir(path) {
-                for entry in top where !essentialNames.contains(entry) && !skeletonDirs.contains(entry) {
-                    let p = "\(path)/\(entry)"
-                    if removeItem(p) { removed += 1 } else { survivors.append(p) }
-                }
-            } else {
-                survivors.append(path)
+            for item in items { work.append("\(dirPath)/\(item)") }
+        }
+        if let top = listDir(path) {
+            for entry in top where !essentialNames.contains(entry) && !skeletonDirs.contains(entry) {
+                work.append("\(path)/\(entry)")
             }
-            return survivors
+        } else {
+            unlistable.append(path)
         }
 
-        var survivors = sweepPass()
+        // Tier 1: parallel native removal over the whole work list at once.
+        let run = ParallelWipeRun()
+        parallelWipeSweep(work, run: run)
+        var removed = run.removed
+        var survivors = unlistable + run.failed.map { $0.path }
+
         if !survivors.isEmpty {
             log("wipe: \(survivors.count) item(s) refused — opening tree, retrying")
             _ = openTree(path)
@@ -1298,12 +1520,52 @@ final class ProfileEngine {
                     _ = vfs_make_accessible(survivor, true)
                 }
             }
-            survivors = sweepPass()
-        }
-        if !survivors.isEmpty {
-            // namecache misses can make a whole patch pass whiff — one more
-            // round now that the tree's been warmed twice
-            survivors = sweepPass()
+            // Tier 2: re-discover (files may have churned) + parallel native
+            // retry, then Tier 3: the full serial escalation ladder on the
+            // remainder — identical semantics to the original retry loop.
+            work = []
+            unlistable = []
+            for dir in skeletonDirs {
+                let dirPath = "\(path)/\(dir)"
+                if pathIsAbsent(dirPath) { continue }
+                guard let items = listDir(dirPath) else {
+                    unlistable.append(dirPath)
+                    continue
+                }
+                for item in items { work.append("\(dirPath)/\(item)") }
+            }
+            if let top = listDir(path) {
+                for entry in top where !essentialNames.contains(entry) && !skeletonDirs.contains(entry) {
+                    work.append("\(path)/\(entry)")
+                }
+            } else {
+                unlistable.append(path)
+            }
+            let retryRun = ParallelWipeRun()
+            parallelWipeSweep(work, run: retryRun)
+            removed += retryRun.removed
+            survivors = unlistable + retryRun.failed.map { $0.path }
+            // Full ladder on whatever native retries could not remove.
+            for survivor in survivors {
+                if removeItem(survivor) { removed += 1 }
+            }
+            // Post-ladder residue check for the KEPT log below.
+            var residue: [String] = []
+            for dir in skeletonDirs {
+                let dirPath = "\(path)/\(dir)"
+                if pathIsAbsent(dirPath) { continue }
+                guard let items = listDir(dirPath) else {
+                    residue.append(dirPath)
+                    continue
+                }
+                for item in items { residue.append("\(dirPath)/\(item)") }
+            }
+            if let top = listDir(path) {
+                for entry in top where !essentialNames.contains(entry) && !skeletonDirs.contains(entry) {
+                    residue.append("\(path)/\(entry)")
+                }
+            }
+            survivors = residue
         }
         for p in survivors {
             // post-mortem: mode/uid/flags names what resists deletion
@@ -2825,15 +3087,136 @@ final class ProfileEngine {
 
     // MARK: System dirs — capture / wipe / restore
 
-    private let systemRoots: [(label: String, root: String, daemon: String?)] = [
-        ("splashboard", "/private/var/mobile/Library/SplashBoard/Snapshots", nil),
-        ("usernotifications", "/private/var/mobile/Library/UserNotifications", "usernoted"),
-        ("pushstore", "/private/var/mobile/Library/SpringBoard/PushStore", "apsd"),
+    private struct SystemRootSpec {
+        let label: String
+        let root: String
+        let daemon: String?
+        let registeredContainer: Bool
+    }
+
+    private let fixedSystemRoots: [SystemRootSpec] = [
+        SystemRootSpec(label: "splashboard", root: "/private/var/mobile/Library/SplashBoard/Snapshots", daemon: "splashboardd", registeredContainer: false),
+        SystemRootSpec(label: "usernotifications", root: "/private/var/mobile/Library/UserNotifications", daemon: "usernoted", registeredContainer: false),
+        SystemRootSpec(label: "pushstore", root: "/private/var/mobile/Library/SpringBoard/PushStore", daemon: "apsd", registeredContainer: false),
+        SystemRootSpec(label: "safari-cookies", root: "/private/var/mobile/Library/Cookies", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "safari-webkit", root: "/private/var/mobile/Library/WebKit", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "safari-library", root: "/private/var/mobile/Library/Safari", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "safari-http-storages", root: "/private/var/mobile/Library/HTTPStorages", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "safari-safe-browsing", root: "/private/var/mobile/Library/SafariSafeBrowsing", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "safari-cache", root: "/private/var/mobile/Library/Caches/com.apple.mobilesafari", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "safari-view-service-cache", root: "/private/var/mobile/Library/Caches/com.apple.SafariViewService", daemon: "cookied", registeredContainer: false),
+        SystemRootSpec(label: "webkit-networking-cache", root: "/private/var/mobile/Library/Caches/com.apple.WebKit.Networking", daemon: "cookied", registeredContainer: false),
     ]
+    private let sharedWebProcessKeywords = [
+        "mobilesafari", "safariviewservice", "webkit.networking", "webkit.webcontent", "cookied",
+    ]
+
+    private let safariContainerKeywords = [
+        "com.apple.mobilesafari", "mobilesafari", "safariviewservice",
+        "safari", "webkit", "com.apple.webapp",
+    ]
+
+    private func safariRegisteredContainers() -> [MatchedContainer] {
+        var found = scanContainers(
+            safariContainerKeywords,
+            appIdentifiers: ["com.apple.mobilesafari", "com.apple.SafariViewService"]
+        )
+        var discoveryOK = lastContainerScanSucceeded
+
+        // System groups use either MCM metadata or the identifier itself as
+        // the directory name. They are outside the app/app-group families
+        // covered by scanContainers.
+        let systemGroupRoots = [
+            "/var/containers/Shared/SystemGroup",
+            "/private/var/containers/Shared/SystemGroup",
+        ]
+        var enumeratedSystemGroups = false
+        for root in systemGroupRoots {
+            guard let entries = listDir(root) else { continue }
+            enumeratedSystemGroups = true
+            for entry in entries {
+                let path = "\(root)/\(entry)"
+                let registered = readBundleID(path)
+                if registered == nil,
+                   containerMetadataIsAbsent(path) != true,
+                   !entry.lowercased().hasPrefix("systemgroup.") {
+                    discoveryOK = false
+                    log("Safari system-group metadata unreadable for \(path)")
+                }
+                let identifier = registered ?? entry
+                let lower = identifier.lowercased()
+                if safariContainerKeywords.contains(where: { lower.contains($0) }) {
+                    found.append(MatchedContainer(path: path, identifier: identifier, isGroup: true))
+                }
+            }
+            break
+        }
+        if !enumeratedSystemGroups,
+           !systemGroupRoots.allSatisfy({ pathIsAbsent($0) }) {
+            discoveryOK = false
+            log("Safari system-group discovery failed: roots are not absent but cannot be enumerated")
+        }
+
+        var seen = Set<String>()
+        let unique = found.filter { seen.insert($0.path).inserted }
+        lastSystemRootDiscoverySucceeded = discoveryOK
+        return unique
+    }
+
+    private func systemLabelComponent(_ value: String) -> String {
+        let normalized = value.replacingOccurrences(
+            of: "[^A-Za-z0-9._-]",
+            with: "_",
+            options: .regularExpression
+        )
+        return normalized.isEmpty ? "unknown" : normalized
+    }
+
+    private func currentSystemRoots() -> [SystemRootSpec] {
+        let safari = safariRegisteredContainers().map { container -> SystemRootSpec in
+            let family: String
+            if container.path.contains("/Shared/SystemGroup/") {
+                family = "system-group"
+            } else if container.path.contains("/Shared/AppGroup/") {
+                family = "app-group"
+            } else if container.path.contains("/PluginKitPlugin/") {
+                family = "plugin"
+            } else {
+                family = "app"
+            }
+            return SystemRootSpec(
+                label: "safari-container-\(family)-\(systemLabelComponent(container.identifier))",
+                root: container.path,
+                daemon: "cookied",
+                registeredContainer: true
+            )
+        }
+        let duplicateLabels = Dictionary(grouping: safari, by: \.label)
+            .filter { $0.value.count > 1 }
+            .keys
+            .sorted()
+        if !duplicateLabels.isEmpty {
+            lastSystemRootDiscoverySucceeded = false
+            log("Safari container discovery found duplicate registrations for \(duplicateLabels)")
+        }
+        return fixedSystemRoots + safari
+    }
+
+    private func quiesceSystemRootWriters() {
+        _ = killTargetProcs(sharedWebProcessKeywords)
+        for daemon in Set(fixedSystemRoots.compactMap { $0.daemon }) {
+            killDaemon(daemon)
+        }
+    }
 
     private enum SystemRootAccess {
         case absent
         case accessible(String)
+        // Every lookup for the root was denied by the sandbox (EPERM/EACCES):
+        // the tree exists but gecko can never touch it from this process.
+        // Owners treat this as a non-binding skip — the surface is simply
+        // unmanaged this run.
+        case denied
         case inaccessible
     }
 
@@ -2853,15 +3236,348 @@ final class ProfileEngine {
         return unique
     }
 
+    // MARK: APN token rows (com.apple.apsd genp) — capture / sweep / restore
+
+    private let apnAccessGroup = "com.apple.apsd"
+
+    // APNs per-topic token rows live in the keychain under com.apple.apsd.
+    // They are NOT keyword-scoped: the group is the closed set, and purging
+    // it forces a fresh APNs registration on the next app launch (proven
+    // on-device: the MITM'd pushToken changed after this sweep). Profiles
+    // archive their own rows so a switch restores the profile's tokens —
+    // accounts then never share a token on the app's backend.
+    func captureAPNRows(quiesceSecurityd: Bool = true) -> [[String: Any]] {
+        lastAPNCaptureSucceeded = false
+        guard let dbPath = prepareKeychainAccess(writable: false) else {
+            log("apn: capture failed - database and sidecars are not accessible")
+            return []
+        }
+        if quiesceSecurityd { killDaemon("securityd") }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+            log("apn: capture failed - sqlite open failed")
+            if db != nil { sqlite3_close(db) }
+            return []
+        }
+        sqlite3_busy_timeout(db, 8000)
+        defer { sqlite3_close(db) }
+        guard sqliteQuickCheck(db, label: "apn capture") else {
+            log("apn: capture failed - database integrity check failed")
+            return []
+        }
+        guard sqlite3_exec(db, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else {
+            log("apn: capture snapshot transaction could not start")
+            return []
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var stmt: OpaquePointer?
+        let sql = "SELECT rowid, * FROM genp WHERE CAST(\"agrp\" AS TEXT) = ?"
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: capture query failed")
+            return []
+        }
+        sqlite3_bind_text(stmt, 1, apnAccessGroup, -1, transient)
+        var rows: [[String: Any]] = []
+        var ingestOK = true
+        stepLoop: while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { ingestOK = false; break }
+            let rid = sqlite3_column_int64(stmt, 0)
+            var row: [String: Any] = ["_table": "genp", "_rowid": rid]
+            let colCount = sqlite3_column_count(stmt)
+            for i in 1..<colCount {
+                guard let cn = sqlite3_column_name(stmt, i) else { continue }
+                guard let value = archiveSQLiteValue(stmt, column: i) else { ingestOK = false; break stepLoop }
+                row[String(cString: cn)] = value
+            }
+            rows.append(row)
+        }
+        sqlite3_finalize(stmt)
+        let commitOK = sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK
+        lastAPNCaptureSucceeded = ingestOK && commitOK
+        if !commitOK { log("apn: capture snapshot transaction could not finish") }
+        log("apn: captured \(rows.count) token row(s)")
+        return rows
+    }
+
+    // Delete every com.apple.apsd genp row (purge-only semantics: next
+    // registration mints fresh tokens). One transaction, residual-verified.
+    @discardableResult
+    func sweepAPNRows() -> Int {
+        lastAPNSweepSucceeded = false
+        guard let dbPath = prepareKeychainAccess(writable: true) else {
+            log("apn: sweep failed - database and sidecars are not accessible")
+            return 0
+        }
+        killDaemon("securityd")
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+            log("apn: sweep failed - sqlite open failed")
+            if db != nil { sqlite3_close(db) }
+            return 0
+        }
+        sqlite3_busy_timeout(db, 8000)
+        defer {
+            if db != nil {
+                sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL)", nil, nil, nil)
+                sqlite3_close(db)
+            }
+        }
+        guard sqliteQuickCheck(db, label: "apn sweep") else {
+            log("apn: sweep refused - database integrity check failed")
+            return 0
+        }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            log("apn: sweep transaction could not start")
+            return 0
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        var deleted = 0
+        var stmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM genp WHERE CAST(\"agrp\" AS TEXT) = ?", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_text(stmt, 1, apnAccessGroup, -1, transient)
+            sqlite3_step(stmt)
+            deleted = Int(sqlite3_changes(db))
+            sqlite3_finalize(stmt)
+        }
+        var residual = -1
+        if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM genp WHERE CAST(\"agrp\" AS TEXT) = ?", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_text(stmt, 1, apnAccessGroup, -1, transient)
+            if sqlite3_step(stmt) == SQLITE_ROW { residual = Int(sqlite3_column_int64(stmt, 0)) }
+            sqlite3_finalize(stmt)
+        }
+        if residual != 0 {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: sweep rolled back - residual \(residual)")
+            return 0
+        }
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: sweep commit failed")
+            return 0
+        }
+        lastAPNSweepSucceeded = true
+        log("apn: swept \(deleted) token row(s)")
+        if deleted > 0 {
+            // NOTE: apsd's in-RAM registry still holds the old tokens until
+            // its next restart. Do not open a per-surface launchd session here;
+            // the workflow's shared protected-daemon batch runs after every
+            // store mutation and exit-proves the old apsd instance there.
+            log("apn: apsd restart deferred to the shared protected-daemon batch")
+        }
+        return deleted
+    }
+
+    // Purge the live rows, then insert the archived rows under one
+    // transaction: every activation = purge current + restore own. Exact
+    // rowid is preferred (persistent identity); on a collision with a row
+    // created after the archive, the row is inserted under a fresh rowid —
+    // apsd resolves items by agrp/acct, not by DB rowid.
+    func restoreAPNRows(_ rows: [[String: Any]], reloadRegistry: Bool = true) -> Int {
+        lastAPNRestoreSucceeded = true
+        guard !rows.isEmpty else { return 0 }
+        guard let dbPath = prepareKeychainAccess(writable: true) else {
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        killDaemon("securityd")
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        sqlite3_busy_timeout(db, 8000)
+        defer {
+            if db != nil {
+                sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL)", nil, nil, nil)
+                sqlite3_close(db)
+            }
+        }
+        guard sqliteQuickCheck(db, label: "apn restore") else {
+            log("apn: restore refused - database integrity check failed")
+            return 0
+        }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            log("apn: restore transaction could not start")
+            return 0
+        }
+        var purgeStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM genp WHERE CAST(\"agrp\" AS TEXT) = ?", -1, &purgeStmt, nil) == SQLITE_OK, let purgeStmt {
+            sqlite3_bind_text(purgeStmt, 1, apnAccessGroup, -1, transient)
+            sqlite3_step(purgeStmt)
+            sqlite3_finalize(purgeStmt)
+        } else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: restore purge failed")
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        guard let liveColumns = sqliteColumns(db, table: "genp") else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: genp columns unavailable")
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        var restored = 0
+        var failed = false
+        var seen = Set<String>()
+        for row in rows {
+            guard let rowid = archivedInt64(row["_rowid"]),
+                  seen.insert("genp:\(rowid)").inserted else {
+                failed = true
+                break
+            }
+            let dataCols = row.keys.filter { $0 != "_table" && $0 != "_rowid" && $0 != "rowid" }.sorted()
+            guard !dataCols.isEmpty, Set(dataCols).isSubset(of: liveColumns) else {
+                failed = true
+                break
+            }
+            var collisionStmt: OpaquePointer?
+            var useRowid = true
+            if sqlite3_prepare_v2(db, "SELECT 1 FROM genp WHERE rowid = ? LIMIT 1", -1, &collisionStmt, nil) == SQLITE_OK, let collisionStmt {
+                sqlite3_bind_int64(collisionStmt, 1, rowid)
+                if sqlite3_step(collisionStmt) == SQLITE_ROW { useRowid = false }
+                sqlite3_finalize(collisionStmt)
+            }
+            let cols = useRowid ? (["rowid"] + dataCols) : dataCols
+            let placeholders = cols.map { _ in "?" }.joined(separator: ", ")
+            let colNames = cols.map { "\"\($0)\"" }.joined(separator: ", ")
+            let sql = "INSERT INTO genp (\(colNames)) VALUES (\(placeholders))"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+                failed = true
+                break
+            }
+            var bindOK = true
+            for (i, col) in cols.enumerated() {
+                let idx = Int32(i + 1)
+                if col == "rowid" {
+                    if sqlite3_bind_int64(stmt, idx, rowid) != SQLITE_OK { bindOK = false }
+                    continue
+                }
+                if !bindArchivedSQLiteValue(row[col], to: stmt, index: idx, transient: transient) {
+                    bindOK = false
+                    break
+                }
+            }
+            if bindOK, sqlite3_step(stmt) == SQLITE_DONE {
+                restored += 1
+                if !useRowid { log("apn: rowid \(rowid) collided; row restored under a fresh rowid") }
+            } else {
+                failed = true
+            }
+            sqlite3_finalize(stmt)
+            if failed { break }
+        }
+        if failed || restored != rows.count {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: restore rolled back (\(restored)/\(rows.count) staged)")
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            log("apn: restore commit failed")
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        guard sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL)", nil, nil, nil) == SQLITE_OK else {
+            log("apn: restore committed but WAL checkpoint failed")
+            lastAPNRestoreSucceeded = false
+            return 0
+        }
+        // ---- readback verification ----
+        // The transaction proves the writes staged; this proves they persisted
+        // and are queryable. Every archived row's UUID must be present exactly
+        // once under the apsd group — UUIDs are the stable identity across
+        // the rowid remap that collision fallbacks perform. Fail-closed: a
+        // row without an archived UUID counts as unverified.
+        var verifiedRows = 0
+        for row in rows {
+            // The archived UUID is a type-tagged dict ({"type": ..., "value": ...}),
+            // not a plain String — decode and bind it exactly as the INSERT did,
+            // so the comparison is storage-class-correct. A NULL/missing UUID
+            // binds NULL and never matches (fail-closed, as documented).
+            guard let archivedUUID = row["UUID"] else { continue }
+            var vStmt: OpaquePointer?
+            if sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM genp WHERE CAST(\"agrp\" AS TEXT) = ? AND \"UUID\" = ?", -1, &vStmt, nil) == SQLITE_OK, let vStmt {
+                sqlite3_bind_text(vStmt, 1, apnAccessGroup, -1, transient)
+                if bindArchivedSQLiteValue(archivedUUID, to: vStmt, index: 2, transient: transient),
+                   sqlite3_step(vStmt) == SQLITE_ROW,
+                   sqlite3_column_int64(vStmt, 0) == 1 {
+                    verifiedRows += 1
+                }
+                sqlite3_finalize(vStmt)
+            }
+        }
+        lastAPNRestoreSucceeded = (verifiedRows == rows.count)
+        if lastAPNRestoreSucceeded {
+            log("verify apn restore: PASS (\(verifiedRows)/\(rows.count) rows, UUIDs matched)")
+        } else {
+            log("verify apn restore: FAIL (\(verifiedRows)/\(rows.count) rows matched)")
+        }
+        sqlite3_close(db)
+        db = nil
+        killDaemon("securityd")
+        // apsd loads its token registry from the keychain at daemon startup
+        // and never re-reads it per registration (proven: rows hold
+        // cdat==mdat across weeks of launches, yet a restored row was never
+        // served to a live apsd). Restarting apsd AFTER the rows are
+        // committed is what makes the restore take effect — without it the
+        // app's next registration misses in apsd's RAM registry, hits APNs,
+        // and mints a brand-new token, orphaning the restored rows.
+        // Best-effort by design: the DB restore is 100% verified above
+        // (UUID readback), so a failed registry reload must NOT fail the
+        // switch — it degrades to fresh-registration semantics and
+        // self-heals at apsd's next natural restart. Reported via
+        // lastAPNRegistryReloaded for the result card, never as an error.
+        lastAPNRegistryReloaded = false
+        if !reloadRegistry {
+            log("apn: apsd reload deferred to the shared protected-daemon batch")
+        } else if RemoteCall.launchdRemoteCallRequiresReboot() {
+            log("apn: apsd reload skipped — launchd quarantined (reboot pending); registry will load restored rows at apsd's next natural restart")
+        } else if mgr.reloadDaemonForCache("apsd") {
+            lastAPNRegistryReloaded = true
+            log("apn: apsd restarted — registry loaded the restored rows")
+        } else {
+            log("apn: apsd reload FAILED — registry stale; next registration mints fresh (rows remain verified in DB)")
+        }
+        log("apn: restored \(restored)/\(rows.count) token row(s)")
+        return restored
+    }
+
     private func resolveSystemRoot(_ root: String) -> SystemRootAccess {
         var existing: [String] = []
+        var lookupFailed = false
+        var allFailuresDenied = true
         for candidate in pathVariants(for: root) {
             var st = stat()
-            guard stat(candidate, &st) == 0 else { continue }
-            existing.append(candidate)
-            if (try? fm.contentsOfDirectory(atPath: candidate)) != nil {
-                if candidate != root { log("system root alias: \(root) -> \(candidate)") }
-                return .accessible(candidate)
+            if stat(candidate, &st) == 0 {
+                existing.append(candidate)
+                if (try? fm.contentsOfDirectory(atPath: candidate)) != nil {
+                    if candidate != root { log("system root alias: \(root) -> \(candidate)") }
+                    return .accessible(candidate)
+                }
+            } else {
+                let code = errno
+                if code != ENOENT && code != ENOTDIR {
+                    lookupFailed = true
+                    if code != EPERM && code != EACCES { allFailuresDenied = false }
+                    // stat itself can be denied even though the vnode exists.
+                    // Give VFS one chance, then preserve the failure as
+                    // inaccessible rather than misreporting a clean absence.
+                    if vfs_make_accessible(candidate, true) == 0,
+                       stat(candidate, &st) == 0 {
+                        existing.append(candidate)
+                        if (try? fm.contentsOfDirectory(atPath: candidate)) != nil {
+                            if candidate != root { log("system root alias: \(root) -> \(candidate)") }
+                            return .accessible(candidate)
+                        }
+                    }
+                }
             }
         }
         for candidate in existing {
@@ -2870,28 +3586,55 @@ final class ProfileEngine {
             if candidate != root { log("system root alias: \(root) -> \(candidate)") }
             return .accessible(candidate)
         }
-        return existing.isEmpty ? .absent : .inaccessible
+        if existing.isEmpty && !lookupFailed { return .absent }
+        if existing.isEmpty && lookupFailed && allFailuresDenied { return .denied }
+        return .inaccessible
     }
 
-    private func matchedSystemEntries(root: String, keywords: [String]) -> [String] {
-        guard let entries = listDir(root) else { return [] }
-        return entries.filter { e in
-            let lower = e.lowercased()
-            return keywords.contains(where: { lower.contains($0) })
-        }
+    private func matchedSystemEntries(root: String, keywords: [String]) -> [String]? {
+        // These stores contain opaque filenames and aggregate databases.
+        // Attribution by bundle substring leaves cross-profile state behind,
+        // so profiles snapshot and reset the complete registered roots.
+        _ = keywords
+        return listDir(root)
     }
 
-    // Copies matched items into <archive>/<label>/. The destructive half is
+    // Copies every item into <archive>/<label>/. The destructive half is
     // optional so captureState can remain a true read-only snapshot operation.
     @discardableResult
     func captureAndWipeSystemDirs(_ keywords: [String], archive: String?, removeAfterCapture: Bool = true) -> Int {
         lastSystemOperationSucceeded = true
+        quiesceSystemRootWriters()
         var captured = 0
-        for spec in systemRoots {
+        let specs = currentSystemRoots()
+        guard lastSystemRootDiscoverySucceeded else {
+            lastSystemOperationSucceeded = false
+            log("system capture/reset refused: Safari container discovery was incomplete")
+            return 0
+        }
+        for spec in specs {
             let root: String
             switch resolveSystemRoot(spec.root) {
             case .absent:
+                if let archive {
+                    do {
+                        // An empty directory is an explicit "absent/empty at
+                        // capture" marker. If the store appears later, restore
+                        // must wipe it instead of confusing this profile with a
+                        // legacy archive that never covered the surface.
+                        try fm.createDirectory(
+                            atPath: "\(archive)/\(spec.label)",
+                            withIntermediateDirectories: true
+                        )
+                    } catch {
+                        lastSystemOperationSucceeded = false
+                        log("\(spec.label): absence marker create failed: \(error.localizedDescription)")
+                    }
+                }
                 log("\(spec.label): system root is absent")
+                continue
+            case .denied:
+                log("\(spec.label): DENIED (sandbox) — non-binding, not archived")
                 continue
             case .inaccessible:
                 lastSystemOperationSucceeded = false
@@ -2900,7 +3643,51 @@ final class ProfileEngine {
             case .accessible(let resolvedRoot):
                 root = resolvedRoot
             }
-            let matches = matchedSystemEntries(root: root, keywords: keywords)
+            if let archive {
+                do {
+                    try fm.createDirectory(
+                        atPath: "\(archive)/\(spec.label)",
+                        withIntermediateDirectories: true
+                    )
+                } catch {
+                    lastSystemOperationSucceeded = false
+                    log("\(spec.label): archive root create failed: \(error.localizedDescription)")
+                    continue
+                }
+            }
+            if spec.registeredContainer {
+                if let archive {
+                    lastCopyFailed = []
+                    _ = copyContainerPayload(
+                        src: root,
+                        dst: "\(archive)/\(spec.label)"
+                    )
+                    if lastCopyFailed.isEmpty {
+                        captured += listDir("\(archive)/\(spec.label)")?.count ?? 0
+                        log("\(spec.label): captured registered Safari container payload")
+                    } else {
+                        lastSystemOperationSucceeded = false
+                        log("\(spec.label): registered Safari container capture failed")
+                    }
+                }
+                if removeAfterCapture {
+                    let removed = wipeContainer(root)
+                    let residual = payloadEntryCount(root)
+                    if archive == nil { captured += removed }
+                    if residual != 0 {
+                        lastSystemOperationSucceeded = false
+                        log("verify \(spec.label): FAIL (\(residual) payload item(s) remain)")
+                    } else {
+                        log("verify \(spec.label): PASS (registration retained, payload empty)")
+                    }
+                }
+                continue
+            }
+            guard let matches = matchedSystemEntries(root: root, keywords: keywords) else {
+                lastSystemOperationSucceeded = false
+                log("\(spec.label): system root became unreadable before capture")
+                continue
+            }
             for m in matches {
                 let src = "\(root)/\(m)"
                 if let archive {
@@ -2922,31 +3709,81 @@ final class ProfileEngine {
                 }
             }
             if removeAfterCapture {
-                if let daemon = spec.daemon, !matches.isEmpty { killDaemon(daemon) }
-                let leftover = matchedSystemEntries(root: root, keywords: keywords).count
-                if leftover != 0 { lastSystemOperationSucceeded = false }
-                log("verify \(spec.label): \(leftover == 0 ? "PASS" : "FAIL (\(leftover) remain)")")
+                if let remaining = matchedSystemEntries(root: root, keywords: keywords) {
+                    let leftover = remaining.count
+                    if leftover != 0 { lastSystemOperationSucceeded = false }
+                    log("verify \(spec.label): \(leftover == 0 ? "PASS" : "FAIL (\(leftover) remain)")")
+                } else {
+                    lastSystemOperationSucceeded = false
+                    log("verify \(spec.label): FAIL (root unreadable)")
+                }
             }
         }
+        if removeAfterCapture { quiesceSystemRootWriters() }
         return captured
     }
 
     @discardableResult
     func restoreSystemDirs(archive: String) -> Int {
         lastSystemOperationSucceeded = true
+        quiesceSystemRootWriters()
         var restored = 0
-        for spec in systemRoots {
+        let specs = currentSystemRoots()
+        guard lastSystemRootDiscoverySucceeded else {
+            lastSystemOperationSucceeded = false
+            log("system restore refused: Safari container discovery was incomplete")
+            return 0
+        }
+        let knownLabels = Set(specs.map(\.label))
+        guard let archiveLabels = listDir(archive) else {
+            lastSystemOperationSucceeded = false
+            log("system restore archive root is unreadable")
+            return 0
+        }
+        let archivedLabels = Set(archiveLabels)
+        let missingDestinations = archivedLabels.subtracting(knownLabels)
+        if !missingDestinations.isEmpty {
+            lastSystemOperationSucceeded = false
+            log("system restore: registered destinations missing for \(missingDestinations.sorted())")
+        }
+        for spec in specs {
             let src = "\(archive)/\(spec.label)"
-            guard fm.fileExists(atPath: src) else { continue }
+            var sourceStatus = stat()
+            if lstat(src, &sourceStatus) != 0 {
+                let code = errno
+                guard code == ENOENT || code == ENOTDIR else {
+                    lastSystemOperationSucceeded = false
+                    log("\(spec.label): archive lookup failed errno=\(code)")
+                    continue
+                }
+                // A Safari/WebKit container may be registered after the
+                // profile was captured. It has no state in this profile and
+                // therefore must be empty rather than inheriting the previous
+                // live profile's payload.
+                if spec.registeredContainer {
+                    _ = wipeContainer(spec.root)
+                    if payloadEntryCount(spec.root) != 0 {
+                        lastSystemOperationSucceeded = false
+                        log("\(spec.label): unarchived registered container could not be reset")
+                    }
+                }
+                continue
+            }
             guard let items = listDir(src) else {
                 lastSystemOperationSucceeded = false
                 continue
             }
             let root: String
             switch resolveSystemRoot(spec.root) {
+            case .absent where items.isEmpty:
+                log("\(spec.label): empty archive matches absent restore root")
+                continue
             case .absent:
                 lastSystemOperationSucceeded = false
                 log("\(spec.label): restore root is absent")
+                continue
+            case .denied:
+                log("\(spec.label): live root DENIED (sandbox) — restore skipped, non-binding")
                 continue
             case .inaccessible:
                 lastSystemOperationSucceeded = false
@@ -2954,6 +3791,40 @@ final class ProfileEngine {
                 continue
             case .accessible(let resolvedRoot):
                 root = resolvedRoot
+            }
+            if spec.registeredContainer {
+                _ = wipeContainer(root)
+                guard payloadEntryCount(root) == 0 else {
+                    lastSystemOperationSucceeded = false
+                    log("\(spec.label): registered-container pre-restore wipe left payload")
+                    continue
+                }
+                lastCopyFailed = []
+                _ = copyContainerPayload(src: src, dst: root)
+                if lastCopyFailed.isEmpty {
+                    restored += items.count
+                    log("\(spec.label): restored registered Safari container payload")
+                } else {
+                    lastSystemOperationSucceeded = false
+                    log("\(spec.label): registered Safari container restore failed")
+                }
+                continue
+            }
+            guard let liveItems = listDir(root) else {
+                lastSystemOperationSucceeded = false
+                log("\(spec.label): restore destination could not be enumerated")
+                continue
+            }
+            for liveItem in liveItems {
+                if !removeItem("\(root)/\(liveItem)") {
+                    lastSystemOperationSucceeded = false
+                    log("\(spec.label): pre-restore clean failed for \(liveItem)")
+                }
+            }
+            if let residual = listDir(root), !residual.isEmpty {
+                lastSystemOperationSucceeded = false
+                log("\(spec.label): pre-restore clean left \(residual.count) item(s)")
+                continue
             }
             for item in items {
                 let dst = "\(root)/\(item)"
@@ -2968,10 +3839,13 @@ final class ProfileEngine {
                         lastSystemOperationSucceeded = false
                         log("\(spec.label): restore FAILED \(item)")
                     }
+                } else {
+                    lastSystemOperationSucceeded = false
+                    log("\(spec.label): restore FAILED \(item) (copy left \(lastCopyFailed.count) unresolved item(s))")
                 }
             }
-            if let daemon = spec.daemon { killDaemon(daemon) }
         }
+        quiesceSystemRootWriters()
         return restored
     }
 
@@ -2979,6 +3853,299 @@ final class ProfileEngine {
 
     private let cookiesDir = "/private/var/mobile/Library/Cookies"
     private var cookiesPath: String { "\(cookiesDir)/Cookies.binarycookies" }
+
+    // MARK: - Install fingerprint (birth times + iTunesMetadata)
+    //
+    // The nuke stamps every surviving directory's APFS birth time; profiles
+    // own the same surface twice over. Capture records the exact birth/mtime
+    // of every directory that survives a wipe (container roots, skeleton
+    // dirs, registration plists, bundle container roots, emptied system store
+    // roots) and archives iTunesMetadata.plist — the one fingerprint file in
+    // the bundle container, which is otherwise never archived. Restore replays
+    // the recorded values exactly: a restored identity keeps its own install
+    // moment instead of inheriting the switch time. Keys are identifier-based
+    // (same "app:<id>"/"group:<id>" shape the container payload uses), so
+    // archives stay applicable across reinstalls.
+
+    private let fingerprintSkeletonDirs = ["Documents", "Library", "tmp", "SystemData"]
+
+    private func fingerprintContainerSubpaths(_ container: String) -> [(String, String)] {
+        var out: [(String, String)] = []
+        for d in fingerprintSkeletonDirs {
+            out.append(("d:\(d)", "\(container)/\(d)"))
+        }
+        out.append(("reg", "\(container)/.com.apple.mobile_container_manager.metadata.plist"))
+        out.append(("regdir", "\(container)/.com.apple.mobile_container_manager"))
+        out.append(("reg2", "\(container)/.com.apple.mobile_container_manager/metadata.plist"))
+        return out
+    }
+
+    // Bundle container dir per bundle ID for the scope's apps. Identifier
+    // resolution mirrors the nuke's fingerprint phase: Info.plist walk over
+    // the Bundle/Application family; remaining roots are path aliases.
+    private func bundleContainerPaths(for bundleIdentifiers: Set<String>) -> [String: String] {
+        var out: [String: String] = [:]
+        let wanted = Set(bundleIdentifiers.map { $0.lowercased() })
+        for root in ["/private/var/containers/Bundle/Application",
+                     "/var/containers/Bundle/Application"] {
+            guard let uuids = listDir(root) else { continue }
+            var enumeratedAny = false
+            for uuid in uuids {
+                let containerDir = "\(root)/\(uuid)"
+                guard let entries = listDir(containerDir),
+                      let appName = entries.first(where: { $0.hasSuffix(".app") }) else { continue }
+                let infoPath = "\(containerDir)/\(appName)/Info.plist"
+                var info = NSDictionary(contentsOfFile: infoPath)
+                if info == nil {
+                    _ = vfs_make_accessible(infoPath, false)
+                    info = NSDictionary(contentsOfFile: infoPath)
+                }
+                guard let bid = (info?["CFBundleIdentifier"] as? String)?.lowercased(),
+                      wanted.contains(bid) else { continue }
+                enumeratedAny = true
+                if out[bid] == nil { out[bid] = containerDir }
+            }
+            if enumeratedAny { break }
+        }
+        return out
+    }
+
+    // Records the fingerprint surface into the archive: timestamps.json plus
+    // itunesmetadata/<bundle>.plist for every bundle whose file exists. Must
+    // run before manifest creation so both hash into the archive.
+    private func captureInstallFingerprint(
+        dir: String, matched: [MatchedContainer], bundleIdentifiers: Set<String>
+    ) -> (captured: Int, ok: Bool) {
+        var stamps: [[String: Any]] = []
+        func record(_ key: String, _ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return }
+            stamps.append([
+                "key": key,
+                "bs": Int64(st.st_birthtimespec.tv_sec),
+                "bns": Int64(st.st_birthtimespec.tv_nsec),
+                "ms": Int64(st.st_mtimespec.tv_sec),
+                "mns": Int64(st.st_mtimespec.tv_nsec),
+            ])
+        }
+        for mc in matched {
+            let base = "\(mc.isGroup ? "group" : "app"):\(mc.identifier)"
+            record(base, mc.path)
+            for (suffix, path) in fingerprintContainerSubpaths(mc.path) {
+                record("\(base)|\(suffix)", path)
+            }
+        }
+        var itunesArchived = 0
+        for (bid, containerDir) in bundleContainerPaths(for: bundleIdentifiers).sorted(by: { $0.key < $1.key }) {
+            record("bundle:\(bid)", containerDir)
+            let metaPath = "\(containerDir)/iTunesMetadata.plist"
+            record("bundle:\(bid)|itunes", metaPath)
+            var st = stat()
+            guard lstat(metaPath, &st) == 0 else { continue }
+            var data = fm.contents(atPath: metaPath)
+            if data == nil {
+                _ = vfs_make_accessible(metaPath, false)
+                data = fm.contents(atPath: metaPath)
+            }
+            guard let data else {
+                log("fingerprint: iTunesMetadata unreadable for \(bid)")
+                return (stamps.count, false)
+            }
+            do {
+                try fm.createDirectory(atPath: "\(dir)/itunesmetadata", withIntermediateDirectories: true)
+                try data.write(to: URL(fileURLWithPath: "\(dir)/itunesmetadata/\(bid).plist"), options: .atomic)
+                itunesArchived += 1
+            } catch {
+                log("fingerprint: iTunesMetadata archive write failed for \(bid): \(error.localizedDescription)")
+                return (stamps.count, false)
+            }
+        }
+        for spec in currentSystemRoots() {
+            if case .accessible(let path) = resolveSystemRoot(spec.root) {
+                record("system:\(spec.label)", path)
+            }
+        }
+        guard writeJSONArray(stamps, to: "\(dir)/timestamps.json") else {
+            return (stamps.count, false)
+        }
+        log("fingerprint: \(stamps.count) timestamp(s) recorded, \(itunesArchived) iTunesMetadata file(s) archived")
+        return (stamps.count, true)
+    }
+
+    // Replays the captured fingerprint onto the CURRENT allocation. Container
+    // paths resolve through the same identifier keys the payload restore
+    // uses, bundle containers through a fresh Info.plist walk, system roots
+    // through the live spec set. Must run after every content write
+    // (container copy, registration rebasing, system restore) so nothing
+    // rewrites the stamps afterwards. Legacy archives without timestamps.json
+    // skip cleanly and degrade to restore-moment dates.
+    private func restoreInstallFingerprint(
+        dir: String,
+        currentByKey: [String: MatchedContainer],
+        bundleIdentifiers: Set<String>
+    ) -> (stamped: Int, failed: Int, skipped: Bool) {
+        let tsPath = "\(dir)/timestamps.json"
+        guard fm.fileExists(atPath: tsPath) else {
+            log("fingerprint: no timestamp archive (legacy profile) — dates stay at restore moment")
+            return (0, 0, true)
+        }
+        guard let data = fm.contents(atPath: tsPath),
+              let rawStamps = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
+            log("fingerprint: timestamps.json is unreadable")
+            return (0, 1, false)
+        }
+        var stampsByKey: [String: (bs: Int64, bns: Int64, ms: Int64, mns: Int64)] = [:]
+        for entry in rawStamps {
+            guard let key = entry["key"] as? String,
+                  let bs = archivedInt64(entry["bs"]), let bns = archivedInt64(entry["bns"]),
+                  let ms = archivedInt64(entry["ms"]), let mns = archivedInt64(entry["mns"]) else { continue }
+            stampsByKey[key] = (bs, bns, ms, mns)
+        }
+
+        let bundleDirs = bundleContainerPaths(for: bundleIdentifiers)
+        var systemRootsByKey: [String: String] = [:]
+        for spec in currentSystemRoots() {
+            if case .accessible(let path) = resolveSystemRoot(spec.root) {
+                systemRootsByKey["system:\(spec.label)"] = path
+            }
+        }
+
+        func livePath(forKey key: String) -> String? {
+            if key.hasPrefix("system:") { return systemRootsByKey[key] }
+            let parts = key.split(separator: "|", maxSplits: 1).map(String.init)
+            let base = parts[0]
+            let suffix = parts.count > 1 ? parts[1] : nil
+            if base.hasPrefix("bundle:") {
+                guard let dirPath = bundleDirs[String(base.dropFirst("bundle:".count))] else { return nil }
+                if suffix == nil { return dirPath }
+                if suffix == "itunes" { return "\(dirPath)/iTunesMetadata.plist" }
+                return nil
+            }
+            guard let mc = currentByKey[base] else { return nil }
+            if suffix == nil { return mc.path }
+            for (s, path) in fingerprintContainerSubpaths(mc.path) where s == suffix { return path }
+            return nil
+        }
+
+        // iTunesMetadata symmetry FIRST, so the one-stamp-pass covers the
+        // rewritten file too: archived copy returns (fresh bytes), an archive
+        // captured without one removes the live file.
+        var itunesHandled = 0
+        var failed = 0
+        for (bid, containerDir) in bundleDirs {
+            let archivedPath = "\(dir)/itunesmetadata/\(bid).plist"
+            let metaPath = "\(containerDir)/iTunesMetadata.plist"
+            var st = stat()
+            let liveExists = lstat(metaPath, &st) == 0
+            if fm.fileExists(atPath: archivedPath) {
+                guard let data = fm.contents(atPath: archivedPath) else {
+                    log("fingerprint: archived iTunesMetadata unreadable for \(bid)")
+                    failed += 1
+                    continue
+                }
+                if liveExists && !deleteLiveITunesMetadata(metaPath, containerDir: containerDir) {
+                    failed += 1
+                    continue
+                }
+                _ = vfs_make_accessible(containerDir, true)
+                do {
+                    try data.write(to: URL(fileURLWithPath: metaPath), options: .atomic)
+                    itunesHandled += 1
+                } catch {
+                    log("fingerprint: iTunesMetadata write failed for \(bid): \(error.localizedDescription)")
+                    failed += 1
+                }
+            } else if liveExists {
+                if deleteLiveITunesMetadata(metaPath, containerDir: containerDir) {
+                    itunesHandled += 1
+                } else {
+                    log("fingerprint: live iTunesMetadata could not be removed for \(bid)")
+                    failed += 1
+                }
+            }
+        }
+
+        var stamped = 0
+        for (key, times) in stampsByKey {
+            guard let path = livePath(forKey: key) else {
+                log("fingerprint: no live destination for \(key)")
+                failed += 1
+                continue
+            }
+            var st = stat()
+            guard lstat(path, &st) == 0 else { continue } // absent in this allocation
+            let rc = vfs_set_file_times(path, times.bs, times.bns, times.ms, times.mns)
+            var after = stat()
+            if rc == 0, lstat(path, &after) == 0,
+               Int64(after.st_birthtimespec.tv_sec) == times.bs,
+               Int64(after.st_mtimespec.tv_sec) == times.ms {
+                stamped += 1
+            } else {
+                failed += 1
+                log("fingerprint: stamp FAILED for \(path) (rc=\(rc))")
+            }
+        }
+        log("fingerprint: \(stamped) timestamp(s) replayed, \(itunesHandled) iTunesMetadata file(s) handled, \(failed) failure(s)")
+        return (stamped, failed, false)
+    }
+
+    // The save's destructive reset must match the nuke's leave-clean promise:
+    // stamp the surviving surfaces fresh (jittered, fabricated install) and
+    // remove iTunesMetadata so the saved identity's Apple-ID fingerprint
+    // leaves the device with everything else.
+    private func rotateLiveInstallFingerprint(
+        matched: [MatchedContainer], bundleIdentifiers: Set<String>
+    ) -> (set: Int, failed: Int) {
+        let now = Int64(Date().timeIntervalSince1970)
+        var setCount = 0
+        var failedCount = 0
+        func stamp(_ path: String) {
+            var st = stat()
+            guard lstat(path, &st) == 0 else { return }
+            let rc = vfs_set_creation_time(path, now)
+            var after = stat()
+            if rc == 0, lstat(path, &after) == 0,
+               abs(Int64(after.st_birthtimespec.tv_sec) - now) <= 1 {
+                setCount += 1
+            } else {
+                failedCount += 1
+                log("fingerprint: fresh stamp FAILED for \(path) (rc=\(rc))")
+            }
+        }
+        for mc in matched {
+            stamp(mc.path)
+            for (_, path) in fingerprintContainerSubpaths(mc.path) { stamp(path) }
+        }
+        for (bid, containerDir) in bundleContainerPaths(for: bundleIdentifiers) {
+            stamp(containerDir)
+            let metaPath = "\(containerDir)/iTunesMetadata.plist"
+            var st = stat()
+            if lstat(metaPath, &st) == 0 {
+                if deleteLiveITunesMetadata(metaPath, containerDir: containerDir) {
+                    log("fingerprint: iTunesMetadata deleted for \(bid)")
+                } else {
+                    failedCount += 1
+                    log("fingerprint: iTunesMetadata delete FAILED for \(bid)")
+                }
+            }
+        }
+        for spec in currentSystemRoots() {
+            if case .accessible(let path) = resolveSystemRoot(spec.root) { stamp(path) }
+        }
+        log("fingerprint: fresh-stamped \(setCount) entr(yes), \(failedCount) failed")
+        return (setCount, failedCount)
+    }
+
+    // Same escalation the nuke's iTunesMetadata deletion uses: unlink rights
+    // live on the installd-owned parent, and the file can carry UF_IMMUTABLE.
+    private func deleteLiveITunesMetadata(_ metaPath: String, containerDir: String) -> Bool {
+        _ = vfs_make_accessible(containerDir, true)
+        _ = vfs_make_accessible(metaPath, true)
+        chflags(metaPath, 0)
+        guard removeItem(metaPath) else { return false }
+        var st = stat()
+        return lstat(metaPath, &st) != 0
+    }
 
     private func writeJSONArray(_ value: [[String: Any]], to path: String) -> Bool {
         do {
@@ -3042,12 +4209,22 @@ final class ProfileEngine {
     func captureAndDropCookies(_ keywords: [String], archive: String?, dropAfterCapture: Bool = true) -> Int {
         lastCookieOperationSucceeded = true
         var st = stat()
-        guard stat(cookiesPath, &st) == 0 else {
-            if let archive, !writeJSONArray([], to: "\(archive)/cookies.json") {
-                lastCookieOperationSucceeded = false
+        if stat(cookiesPath, &st) != 0 {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR {
+                if let archive, !writeJSONArray([], to: "\(archive)/cookies.json") {
+                    lastCookieOperationSucceeded = false
+                }
+                log("cookies: shared jar is absent — nothing to do")
+                return 0
             }
-            log("cookies: no shared jar — nothing to do")
-            return 0
+            _ = vfs_make_accessible(cookiesDir, true)
+            _ = vfs_make_accessible(cookiesPath, true)
+            guard stat(cookiesPath, &st) == 0 else {
+                lastCookieOperationSucceeded = false
+                log("cookies: jar lookup failed errno=\(errno); not treated as absence")
+                return 0
+            }
         }
         guard vfs_make_accessible(cookiesDir, true) == 0,
               vfs_make_accessible(cookiesPath, true) == 0 else {
@@ -3197,7 +4374,13 @@ final class ProfileEngine {
         lastTCCOperationSucceeded = false
         var st = stat()
         guard stat(tccPath, &st) == 0 else {
-            lastTCCOperationSucceeded = true
+            let code = errno
+            if code == ENOENT || code == ENOTDIR {
+                lastTCCOperationSucceeded = true
+                log("tcc: TCC.db is absent")
+            } else {
+                log("tcc: TCC.db lookup failed errno=\(code); not treated as absence")
+            }
             return []
         }
         guard vfs_make_accessible(tccPath, false) == 0 else { return [] }
@@ -3264,13 +4447,52 @@ final class ProfileEngine {
 
     @discardableResult
     func captureAndResetTCC(_ keywords: [String], archive: String?, resetAfterCapture: Bool = true) -> Int {
+        if ProfileEngine.tccHandlingDisabled {
+            lastTCCOperationSucceeded = true
+            log("tcc: handling disabled for now — capture/reset skipped (non-binding)")
+            return 0
+        }
         lastTCCOperationSucceeded = true
+
+        // Primary path: tccd RemoteCall for the destructive reset. The
+        // capture (read) path still goes through the existing snapshot or
+        // direct machinery; only the reset switches to the RemoteCall.
+        if resetAfterCapture && !keywords.isEmpty {
+            let patterns = keywords.filter { !$0.isEmpty }
+            if !patterns.isEmpty {
+                log("tcc: resetting via tccd RemoteCall (\(patterns.count) pattern(s))")
+                let clauses = patterns
+                    .map { $0.replacingOccurrences(of: "'", with: "''") }
+                    .map { "client LIKE '%\($0)%'" }
+                    .joined(separator: " OR ")
+                let sql = "DELETE FROM access WHERE \(clauses);"
+                let rc = rc_tcc_exec_sql(sql)
+                if rc == 0 {
+                    log("tcc: reset via tccd RemoteCall PASS")
+                    return keywords.count
+                }
+                if rc > 0 {
+                    log("tcc: tccd RemoteCall SQLite error rc=\(rc)")
+                    lastTCCOperationSucceeded = false
+                    return 0
+                }
+                log("tcc: tccd RemoteCall session failed rc=\(rc) — falling back to direct access")
+            }
+        }
+
+        // Legacy fallback: direct database access through vfs_make_accessible
         var st = stat()
         guard stat(tccPath, &st) == 0 else {
-            if let archive, !writeJSONArray([], to: "\(archive)/tcc.json") {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR {
+                if let archive, !writeJSONArray([], to: "\(archive)/tcc.json") {
+                    lastTCCOperationSucceeded = false
+                }
+                log("tcc: TCC.db absent — nothing to do")
+            } else {
                 lastTCCOperationSucceeded = false
+                log("tcc: TCC.db lookup failed errno=\(code); destructive reset refused")
             }
-            log("tcc: TCC.db absent — nothing to do")
             return 0
         }
         let rows = tccCaptureRows(keywords)
@@ -3364,6 +4586,11 @@ final class ProfileEngine {
 
     @discardableResult
     func restoreTCC(archive: String, keywords: [String]) -> Int {
+        if ProfileEngine.tccHandlingDisabled {
+            lastTCCOperationSucceeded = true
+            log("tcc: handling disabled for now — restore skipped (non-binding)")
+            return 0
+        }
         lastTCCOperationSucceeded = true
         let path = "\(archive)/tcc.json"
         guard let jd = try? Data(contentsOf: URL(fileURLWithPath: path)),
@@ -3491,17 +4718,28 @@ final class ProfileEngine {
     // authoritative MCM registration metadata. If any metadata is unreadable,
     // no registration matches, or a resolved store is unreadable, retain the
     // exhaustive scan. Every readable legacy candidate/alias is also returned.
-    private func identifierStorePaths() -> [String] {
+    private func identifierStorePaths() -> [String]? {
         var out = Set<String>()
         let root = "/private/var/containers/Shared/SystemGroup"
-        _ = vfs_make_accessible(root, false)
-        let directories = ((try? fm.contentsOfDirectory(atPath: root)) ?? []).sorted()
 
         func pathIsDefinitelyAbsent(_ path: String) -> Bool {
             var status = stat()
             if lstat(path, &status) == 0 { return false }
             return errno == ENOENT || errno == ENOTDIR
         }
+
+        _ = vfs_make_accessible(root, false)
+        let directories: [String]
+        if let listed = listDir(root) {
+            directories = listed.sorted()
+        } else if pathIsDefinitelyAbsent(root) {
+            directories = []
+        } else {
+            log("idfv: SystemGroup root exists but cannot be enumerated")
+            return nil
+        }
+
+        var storeLookupFailed = false
 
         @discardableResult
         func appendReadableStore(_ path: String, logPrefix: String) -> Bool {
@@ -3516,7 +4754,16 @@ final class ProfileEngine {
             if pathIsDefinitelyAbsent(path) { return false }
             _ = vfs_make_accessible((path as NSString).deletingLastPathComponent, false)
             _ = vfs_make_accessible(path, false)
-            guard NSDictionary(contentsOfFile: path) != nil else { return false }
+            guard NSDictionary(contentsOfFile: path) != nil else {
+                // An existing candidate that cannot be decoded/read is not the
+                // same as an optional path that does not exist. Continuing via
+                // another alias would leave an identity store unmodified.
+                if !pathIsDefinitelyAbsent(path) {
+                    storeLookupFailed = true
+                    log("idfv: existing candidate store is unreadable or malformed: \(path)")
+                }
+                return false
+            }
             out.insert(path)
             log("idfv:   HIT  \(logPrefix)\(path)")
             return true
@@ -3567,6 +4814,10 @@ final class ProfileEngine {
             for path in pathVariants(for: configuredPath) {
                 _ = appendReadableStore(path, logPrefix: "legacy ")
             }
+        }
+        guard !storeLookupFailed else {
+            log("idfv: store discovery failed because an existing candidate was unreadable")
+            return nil
         }
         let result = out.sorted()
         log("idfv: store discovery -> \(result.count) readable store(s)")
@@ -3663,7 +4914,10 @@ final class ProfileEngine {
 
     private func captureIdentifiersTransaction(_ keywords: [String]) -> [String: String] {
         var out: [String: String] = [:]
-        let stores = identifierStorePaths()
+        guard let stores = identifierStorePaths() else {
+            log("idfv: filesystem identifier store discovery failed")
+            return out
+        }
         guard !stores.isEmpty else {
             log("idfv: no filesystem identifier store available on this iOS build")
             return out
@@ -3699,7 +4953,9 @@ final class ProfileEngine {
     private struct IdentifierApplyResult {
         let identifiersOK: Bool
         let gestaltRuntimeReady: Bool
+        let additionalDaemons: [String: Bool]
         let requiresReboot: Bool
+        let batchRan: Bool
     }
 
     // Write identifiers back (profile restore) or rotate them fresh (save).
@@ -3709,32 +4965,78 @@ final class ProfileEngine {
     // store by readback after the shared settling interval.
     @discardableResult
     func applyIdentifiers(_ values: [String: String]) -> Bool {
-        return applyIdentifiers(values, expectedGestalt: nil).identifiersOK
+        return applyIdentifiers(values, expectedGestalt: nil, additionalDaemons: []).identifiersOK
     }
 
     private func applyIdentifiers(
         _ values: [String: String],
-        expectedGestalt: (uuid1: String, uuid2: String)?
+        expectedGestalt: (uuid1: String, uuid2: String)?,
+        additionalDaemons: [String] = []
     ) -> IdentifierApplyResult {
         guard mgr.beginIDFVTransaction() else {
             return IdentifierApplyResult(
                 identifiersOK: false,
                 gestaltRuntimeReady: false,
-                requiresReboot: false
+                additionalDaemons: Dictionary(uniqueKeysWithValues: Set(additionalDaemons).map { ($0, false) }),
+                requiresReboot: false,
+                batchRan: false
             )
         }
         defer { mgr.endIDFVTransaction() }
-        return applyIdentifiersTransaction(values, expectedGestalt: expectedGestalt)
+        let result = applyIdentifiersTransaction(
+            values,
+            expectedGestalt: expectedGestalt,
+            additionalDaemons: additionalDaemons
+        )
+        guard !result.batchRan,
+              !additionalDaemons.isEmpty || expectedGestalt != nil else {
+            return result
+        }
+
+        // Profile save/restore has already changed global stores before this
+        // function runs. Even if no vendor row could be written, those changes
+        // still need the one shared cache-owner barrier.
+        let gestaltBeforeReload: Bool
+        if let expected = expectedGestalt {
+            gestaltBeforeReload = verifyGestalt(expected.uuid1, expected.uuid2)
+        } else {
+            gestaltBeforeReload = false
+        }
+        log("idfv: write exited before daemon reload; running the shared protected-daemon batch")
+        let reload = mgr.reloadIdentityDaemonsForCache(
+            includeMobileGestalt: gestaltBeforeReload,
+            additionalDaemons: additionalDaemons
+        )
+        let gestaltAfterReload: Bool
+        if let expected = expectedGestalt {
+            gestaltAfterReload = verifyGestalt(expected.uuid1, expected.uuid2)
+        } else {
+            gestaltAfterReload = false
+        }
+        return IdentifierApplyResult(
+            identifiersOK: false,
+            gestaltRuntimeReady: expectedGestalt != nil
+                && gestaltBeforeReload
+                && reload.mobileGestalt
+                && !reload.requiresReboot
+                && gestaltAfterReload,
+            additionalDaemons: reload.additionalDaemons,
+            requiresReboot: reload.requiresReboot,
+            batchRan: true
+        )
     }
 
     private func applyIdentifiersTransaction(
         _ values: [String: String],
-        expectedGestalt: (uuid1: String, uuid2: String)?
+        expectedGestalt: (uuid1: String, uuid2: String)?,
+        additionalDaemons: [String]
     ) -> IdentifierApplyResult {
         let failed = IdentifierApplyResult(
             identifiersOK: false,
             gestaltRuntimeReady: false,
-            requiresReboot: false
+            additionalDaemons: Dictionary(uniqueKeysWithValues: Set(additionalDaemons).map { ($0, false) }),
+            requiresReboot: false,
+            batchRan: false
         )
         guard !values.isEmpty else {
             log("idfv: refusing to apply an empty identifier set")
@@ -3745,7 +5047,10 @@ final class ProfileEngine {
             log("idfv: identifier set contains no vendor entries")
             return failed
         }
-        let stores = identifierStorePaths()
+        guard let stores = identifierStorePaths() else {
+            log("idfv: filesystem identifier store discovery failed")
+            return failed
+        }
         guard !stores.isEmpty else {
             log("idfv: no filesystem identifier store available on this iOS build")
             return failed
@@ -3824,7 +5129,8 @@ final class ProfileEngine {
             gestaltBeforeReload = false
         }
         let reload = mgr.reloadIdentityDaemonsForCache(
-            includeMobileGestalt: gestaltBeforeReload
+            includeMobileGestalt: gestaltBeforeReload,
+            additionalDaemons: additionalDaemons
         )
         if !reload.launchServices {
             log("idfv: lsd cache reload failed")
@@ -3907,7 +5213,9 @@ final class ProfileEngine {
         return IdentifierApplyResult(
             identifiersOK: allOK,
             gestaltRuntimeReady: gestaltRuntimeReady,
-            requiresReboot: reload.requiresReboot
+            additionalDaemons: reload.additionalDaemons,
+            requiresReboot: reload.requiresReboot,
+            batchRan: true
         )
     }
 
@@ -3958,10 +5266,7 @@ final class ProfileEngine {
             log("verify gestalt before runtime reload: FAIL")
             return false
         }
-        guard mgr.reloadDaemonForCache(
-            "MobileGestaltHelper",
-            observeReplacement: true
-        ) else {
+        guard mgr.reloadDaemonForCache("MobileGestaltHelper") else {
             log("gestalt: verified runtime cache invalidation FAILED")
             return false
         }
@@ -3996,6 +5301,9 @@ final class ProfileEngine {
         var appGroupIdentifiers: [String]
         var entitlementSources: Int
         var applicationBuilds: [TargetApplicationBuild]
+        // Optional keeps old archives decodable, but validation rejects a
+        // legacy/missing value because their extension scope was never proven.
+        var discoveryComplete: Bool?
     }
 
     // Resolve the target's signed ownership set instead of guessing from app
@@ -4006,6 +5314,14 @@ final class ProfileEngine {
         var appGroups = Set<String>()
         var entitlementSources = 0
         var applicationBuilds: [String: TargetApplicationBuild] = [:]
+        var ingestedBundlePaths = Set<String>()
+        var discoveryComplete = true
+
+        func pathIsDefinitelyAbsent(_ path: String) -> Bool {
+            var status = stat()
+            if lstat(path, &status) == 0 { return false }
+            return errno == ENOENT || errno == ENOTDIR
+        }
 
         func strings(_ value: Any?) -> [String] {
             if let values = value as? [String] { return values }
@@ -4036,9 +5352,16 @@ final class ProfileEngine {
         }
 
         func ingestBundle(at bundlePath: String) {
+            guard ingestedBundlePaths.insert(bundlePath).inserted else { return }
             let infoPath = "\(bundlePath)/Info.plist"
             guard let info = readInfo(infoPath),
-                  let bundleID = info["CFBundleIdentifier"] as? String else { return }
+                  let bundleID = info["CFBundleIdentifier"] as? String else {
+                if !pathIsDefinitelyAbsent(bundlePath) {
+                    discoveryComplete = false
+                    log("scope: existing bundle is unreadable or has invalid Info.plist: \(bundlePath)")
+                }
+                return
+            }
             bundleIDs.insert(bundleID)
             applicationBuilds[bundleID] = TargetApplicationBuild(
                 bundleIdentifier: bundleID,
@@ -4065,15 +5388,44 @@ final class ProfileEngine {
                         keychainGroups.insert("\(team).\(bundleID)")
                     }
                 } else {
+                    discoveryComplete = false
                     log("scope: XML entitlements unavailable for \(bundleID)")
                 }
+            } else {
+                discoveryComplete = false
+                log("scope: CFBundleExecutable is missing for \(bundleID)")
             }
 
-            // Extensions can own the actual session row or a shared opaque
-            // group, so include every signed appex nested under the main app.
-            let plugins = "\(bundlePath)/PlugIns"
-            for entry in listDir(plugins) ?? [] where entry.hasSuffix(".appex") {
-                ingestBundle(at: "\(plugins)/\(entry)")
+            // Extensions, Watch apps, and App Clips can own the actual session
+            // row or a shared opaque group. Walk every supported nested bundle
+            // root; the visited set makes recursive Watch plug-ins safe.
+            let nestedRoots: [(directory: String, suffixes: [String])] = [
+                ("PlugIns", [".appex"]),
+                ("Extensions", [".appex"]),
+                ("Watch", [".app"]),
+                ("AppClips", [".app"]),
+            ]
+            // One successful bundle-root listing tells us which optional
+            // nesting directories actually exist. This removes four failed
+            // VFS/namecache probes for the common app while retaining the old
+            // direct-probe fallback when the root itself cannot be listed.
+            let bundleEntries = listDir(bundlePath).map { Set($0) }
+            for nested in nestedRoots {
+                if let bundleEntries, !bundleEntries.contains(nested.directory) {
+                    continue
+                }
+                let root = "\(bundlePath)/\(nested.directory)"
+                let listed = listDir(root)
+                if listed == nil && !pathIsDefinitelyAbsent(root) {
+                    discoveryComplete = false
+                    log("scope: nested bundle root exists but cannot be enumerated: \(root)")
+                }
+                let entries = (listed ?? []).filter { entry in
+                    nested.suffixes.contains(where: { entry.hasSuffix($0) })
+                }
+                for entry in entries {
+                    ingestBundle(at: "\(root)/\(entry)")
+                }
             }
         }
 
@@ -4084,9 +5436,23 @@ final class ProfileEngine {
         func locateMainBundle(requireFilenameMatch: Bool) -> Bool {
             var found = false
             for root in bundleRoots {
-                for uuid in listDir(root) ?? [] {
+                guard let uuids = listDir(root) else {
+                    if !pathIsDefinitelyAbsent(root) {
+                        discoveryComplete = false
+                        log("scope: bundle container root exists but cannot be enumerated: \(root)")
+                    }
+                    continue
+                }
+                for uuid in uuids {
                     let parent = "\(root)/\(uuid)"
-                    for entry in listDir(parent) ?? [] where entry.hasSuffix(".app") {
+                    guard let parentEntries = listDir(parent) else {
+                        if !pathIsDefinitelyAbsent(parent) {
+                            discoveryComplete = false
+                            log("scope: bundle container exists but cannot be enumerated: \(parent)")
+                        }
+                        continue
+                    }
+                    for entry in parentEntries where entry.hasSuffix(".app") {
                         // App directory names are normally Hinge.app,
                         // Instagram.app, RedditApp.app, etc. Use that cheap
                         // filter first so discovering one target does not burn
@@ -4100,7 +5466,13 @@ final class ProfileEngine {
                         let bundlePath = "\(parent)/\(entry)"
                         let infoPath = "\(bundlePath)/Info.plist"
                         guard let info = readInfo(infoPath),
-                              let bundleID = info["CFBundleIdentifier"] as? String else { continue }
+                              let bundleID = info["CFBundleIdentifier"] as? String else {
+                            if requireFilenameMatch && !pathIsDefinitelyAbsent(bundlePath) {
+                                discoveryComplete = false
+                                log("scope: matching bundle candidate is unreadable: \(bundlePath)")
+                            }
+                            continue
+                        }
                         let lower = bundleID.lowercased()
                         if target.keywords.contains(where: { lower.contains($0) }) {
                             ingestBundle(at: bundlePath)
@@ -4127,22 +5499,48 @@ final class ProfileEngine {
                 keychainGroups.formUnion(strings(entitlements[key]))
             }
             for key in ["application-identifier", "com.apple.application-identifier"] {
-                keychainGroups.formUnion(strings(entitlements[key]))
+                let applicationIdentifiers = strings(entitlements[key])
+                keychainGroups.formUnion(applicationIdentifiers)
+                for applicationIdentifier in applicationIdentifiers {
+                    let parts = applicationIdentifier.split(separator: ".", maxSplits: 1)
+                    if parts.count == 2 {
+                        let bundleID = String(parts[1])
+                        if !bundleID.contains("*") { bundleIDs.insert(bundleID) }
+                    }
+                }
             }
             appGroups.formUnion(strings(entitlements["com.apple.security.application-groups"]))
         }
+
+        // An App Group is also a valid keychain access group. Keep it in the
+        // same ownership set as the explicit keychain and app-ID groups.
+        keychainGroups.formUnion(appGroups)
 
         let scope = TargetAuthScope(
             bundleIdentifiers: bundleIDs.sorted(),
             keychainGroups: keychainGroups.sorted(),
             appGroupIdentifiers: appGroups.sorted(),
             entitlementSources: entitlementSources,
-            applicationBuilds: applicationBuilds.values.sorted { $0.bundleIdentifier < $1.bundleIdentifier }
+            applicationBuilds: applicationBuilds.values.sorted { $0.bundleIdentifier < $1.bundleIdentifier },
+            discoveryComplete: discoveryComplete
         )
-        log("scope: bundles=\(scope.bundleIdentifiers.count) keychain-groups=\(scope.keychainGroups.count) app-groups=\(scope.appGroupIdentifiers.count) entitlement-sources=\(scope.entitlementSources)")
+        log("scope: bundles=\(scope.bundleIdentifiers.count) keychain-groups=\(scope.keychainGroups.count) app-groups=\(scope.appGroupIdentifiers.count) entitlement-sources=\(scope.entitlementSources) complete=\(scope.discoveryComplete == true)")
         for group in scope.keychainGroups { log("scope kc: \(group)") }
         for group in scope.appGroupIdentifiers { log("scope appgroup: \(group)") }
         return scope
+    }
+
+    // Nuke needs the installed build's complete signed ownership scope before
+    // terminating its processes; the PID fallback is only available while alive.
+    func nukeAuthScope(for target: ProfileTargetDef) -> NukeAuthScope {
+        let scope = discoverAuthScope(target)
+        return NukeAuthScope(
+            bundleIdentifiers: scope.bundleIdentifiers,
+            keychainGroups: scope.keychainGroups,
+            appGroupIdentifiers: scope.appGroupIdentifiers,
+            entitlementSources: scope.entitlementSources,
+            discoveryComplete: scope.discoveryComplete == true
+        )
     }
 
     private func writeAuthScope(_ scope: TargetAuthScope, to dir: String) -> Bool {
@@ -4276,7 +5674,6 @@ final class ProfileEngine {
             let lsdPID = "lsd".withCString { pid_by_name($0) }
             let lsdProcess = lsdPID > 0 ? procbypid(lsdPID) : 0
             let namedLSDProcess = "lsd".withCString { procbyname($0) }
-            log("identity preflight: procbypid(1)=\(procbypid(1) != 0) lsdPID=\(lsdPID) lsdProcess=0x\(String(lsdProcess, radix: 16)) namedLSD=0x\(String(namedLSDProcess, radix: 16))")
             if !processWalkerReady
                 || lsdPID <= 0
                 || lsdProcess == 0
@@ -4294,7 +5691,10 @@ final class ProfileEngine {
             return errors
         }
 
-        let stores = identifierStorePaths()
+        guard let stores = identifierStorePaths() else {
+            errors.append("current IDFV identifier-store discovery failed")
+            return errors
+        }
         guard !stores.isEmpty else {
             errors.append("no current IDFV identifier store is readable")
             return errors
@@ -4370,12 +5770,14 @@ final class ProfileEngine {
     private func manifestErrors(
         target: ProfileTargetDef,
         dir: String,
-        validateCurrentDatabases: Bool = true
+        validateCurrentDatabases: Bool = true,
+        verifyInventory: Bool = true
     ) -> [String] {
         let report = ProfileArchiveManifestStore.validate(
             at: URL(fileURLWithPath: dir, isDirectory: true),
             policy: .strict(expectedTarget: target.label),
-            currentDatabaseInputs: validateCurrentDatabases ? archiveDatabaseInputs() : []
+            currentDatabaseInputs: validateCurrentDatabases ? archiveDatabaseInputs() : [],
+            verifyInventory: verifyInventory
         )
         return report.issues
             .filter {
@@ -4405,12 +5807,16 @@ final class ProfileEngine {
         target: ProfileTargetDef,
         dir: String,
         requireAuthenticatedSession: Bool,
-        strictLiveApplicability: Bool
+        strictLiveApplicability: Bool,
+        validateManifestDatabases: Bool? = nil,
+        verifyManifestInventory: Bool = true
     ) -> [String] {
+        let validateDatabases = validateManifestDatabases ?? strictLiveApplicability
         var errors = manifestErrors(
             target: target,
             dir: dir,
-            validateCurrentDatabases: strictLiveApplicability
+            validateCurrentDatabases: validateDatabases,
+            verifyInventory: verifyManifestInventory
         )
         guard let scopeData = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/scope.json")),
               let archivedScope = try? JSONDecoder().decode(TargetAuthScope.self, from: scopeData) else {
@@ -4420,11 +5826,15 @@ final class ProfileEngine {
         if archivedScope.bundleIdentifiers.isEmpty
             || archivedScope.keychainGroups.isEmpty
             || archivedScope.entitlementSources == 0
-            || archivedScope.applicationBuilds.isEmpty {
+            || archivedScope.applicationBuilds.isEmpty
+            || archivedScope.discoveryComplete != true {
             errors.append("profile authentication scope is incomplete")
         }
         if strictLiveApplicability {
             let currentScope = discoverAuthScope(target)
+            if currentScope.discoveryComplete != true {
+                errors.append("installed signed authentication scope could not be enumerated completely")
+            }
             if archivedScope.applicationBuilds != currentScope.applicationBuilds {
                 errors.append("target application or extension version/build differs from the captured profile")
             }
@@ -4449,6 +5859,9 @@ final class ProfileEngine {
                 appIdentifiers: Set(archivedScope.bundleIdentifiers),
                 groupIdentifiers: Set(archivedScope.appGroupIdentifiers)
             )
+            if !lastContainerScanSucceeded {
+                errors.append("current container discovery was incomplete")
+            }
             let currentKeys = Set(current.map { "\($0.isGroup ? "group" : "app"):\($0.identifier)" })
             for item in archived where !currentKeys.contains(item.key) {
                 errors.append("current container missing for \(item.identifier)")
@@ -4514,20 +5927,22 @@ final class ProfileEngine {
         } else {
             errors.append("profile cookies.json is missing or corrupt")
         }
-        if let rows = archivedJSONRows(at: "\(dir)/tcc.json") {
-            var seen = Set<String>()
-            for row in rows {
-                guard let table = row["_table"] as? String,
-                      ["access", "clientversions"].contains(table),
-                      let rowid = archivedInt64(row["_rowid"]),
-                      seen.insert("\(table):\(rowid)").inserted,
-                      archivedSQLiteRowValuesAreValid(row) else {
-                    errors.append("profile tcc.json contains an invalid or duplicate row")
-                    break
+        if !ProfileEngine.tccHandlingDisabled {
+            if let rows = archivedJSONRows(at: "\(dir)/tcc.json") {
+                var seen = Set<String>()
+                for row in rows {
+                    guard let table = row["_table"] as? String,
+                          ["access", "clientversions"].contains(table),
+                          let rowid = archivedInt64(row["_rowid"]),
+                          seen.insert("\(table):\(rowid)").inserted,
+                          archivedSQLiteRowValuesAreValid(row) else {
+                        errors.append("profile tcc.json contains an invalid or duplicate row")
+                        break
+                    }
                 }
+            } else {
+                errors.append("profile tcc.json is missing or corrupt")
             }
-        } else {
-            errors.append("profile tcc.json is missing or corrupt")
         }
         return errors
     }
@@ -4537,9 +5952,9 @@ final class ProfileEngine {
     // helpers are deliberately read-only and run after identity activation.
     private func finalRestoredContainerErrors(
         target: ProfileTargetDef,
-        dir: String,
         scope: TargetAuthScope,
-        archived: [ArchivedContainer]
+        archived: [ArchivedContainer],
+        manifest: ProfileArchiveManifest
     ) -> [String] {
         var errors: [String] = []
         let current = scanContainers(
@@ -4547,6 +5962,9 @@ final class ProfileEngine {
             appIdentifiers: Set(scope.bundleIdentifiers),
             groupIdentifiers: Set(scope.appGroupIdentifiers)
         )
+        if !lastContainerScanSucceeded {
+            errors.append("final container discovery was incomplete")
+        }
         var currentByKey: [String: MatchedContainer] = [:]
         for container in current {
             let key = "\(container.isGroup ? "group" : "app"):\(container.identifier)"
@@ -4571,15 +5989,10 @@ final class ProfileEngine {
             let relative = "containers/\(item.tag)/\(item.identifier)"
             let ignoredRegistrationPaths = Set(essentialNames.map { "\(relative)/\($0)" })
             let issues = ProfileArchiveManifestStore.validateRestoredSubtree(
-                at: URL(fileURLWithPath: dir, isDirectory: true),
+                manifest: manifest,
                 relativePath: relative,
                 against: URL(fileURLWithPath: container.path, isDirectory: true),
                 ignoredRelativePaths: ignoredRegistrationPaths,
-                ignoredRelativePathPredicate: { path in
-                    let prefix = relative + "/"
-                    guard path.hasPrefix(prefix) else { return false }
-                    return self.isVolatileContainerRelativePath(String(path.dropFirst(prefix.count)))
-                },
                 compareMetadata: false
             ).filter { $0.severity == .error }
             if !issues.isEmpty {
@@ -4595,10 +6008,21 @@ final class ProfileEngine {
 
     private func finalRestoredSystemErrors(
         target: ProfileTargetDef,
-        dir: String
+        dir: String,
+        manifest: ProfileArchiveManifest
     ) -> [String] {
         var errors: [String] = []
-        for spec in systemRoots {
+        let specs = currentSystemRoots()
+        if !lastSystemRootDiscoverySucceeded {
+            errors.append("final Safari container discovery was incomplete")
+        }
+        let knownLabels = Set(specs.map(\.label))
+        if let archivedLabels = listDir("\(dir)/system") {
+            for label in Set(archivedLabels).subtracting(knownLabels).sorted() {
+                errors.append("final system restore destination is missing for \(label)")
+            }
+        }
+        for spec in specs {
             let archiveRoot = "\(dir)/system/\(spec.label)"
             var archiveStatus = stat()
             let archivedItems: [String]
@@ -4609,7 +6033,18 @@ final class ProfileEngine {
                 }
                 archivedItems = items
             } else if errno == ENOENT || errno == ENOTDIR {
-                archivedItems = []
+                if spec.registeredContainer {
+                    let residual = payloadEntryCount(spec.root)
+                    if residual != 0 {
+                        errors.append("final unarchived Safari container is not empty for \(spec.label) (\(residual) payload items)")
+                    }
+                    continue
+                }
+                // Legacy profiles predate complete shared-root snapshots and
+                // have no marker directory for these roots. Their apply path
+                // still starts from a global wipe, then restores the legacy
+                // scoped payloads through the compatibility handlers.
+                continue
             } else {
                 errors.append("final system archive lookup failed for \(spec.label)")
                 continue
@@ -4622,6 +6057,9 @@ final class ProfileEngine {
             case .absent:
                 errors.append("final system restore destination is absent for \(spec.label)")
                 continue
+            case .denied:
+                log("final system verification: \(spec.label) DENIED (sandbox) — skipped")
+                continue
             case .inaccessible:
                 errors.append("final system restore destination is unavailable for \(spec.label)")
                 continue
@@ -4632,10 +6070,21 @@ final class ProfileEngine {
                 errors.append("final system restore destination became unreadable for \(spec.label)")
                 continue
             }
+            // Daemon-written shared roots (usernoted/apsd/splashboardd/cookied…)
+            // can be rewritten at any moment by the very daemons the identity
+            // batch restarts, so exact entry-set/hash matching there races live
+            // writers. The restore itself is already complete; reappearance or
+            // in-place rewrites are churn, not profile drift.
+            if let daemon = spec.daemon, !spec.registeredContainer {
+                log("final system verification: \(spec.label) churn-owned (\(daemon)) — \(liveEntries.count) live entr\(liveEntries.count == 1 ? "y" : "ies") accepted without exact match")
+                continue
+            }
             let expectedNames = Set(archivedItems)
-            let actualNames = Set(liveEntries.filter { entry in
-                let lower = entry.lowercased()
-                return target.keywords.contains(where: { lower.contains($0) })
+            // Complete shared roots are archived, so compare the complete live
+            // set. Registered Safari containers retain only their MCM metadata
+            // outside the profile payload.
+            let actualNames = Set(liveEntries.filter {
+                !spec.registeredContainer || !essentialNames.contains($0)
             })
             if expectedNames != actualNames {
                 errors.append("final system entry set mismatch for \(spec.label)")
@@ -4643,7 +6092,7 @@ final class ProfileEngine {
             for item in archivedItems {
                 let relative = "system/\(spec.label)/\(item)"
                 let issues = ProfileArchiveManifestStore.validateRestoredSubtree(
-                    at: URL(fileURLWithPath: dir, isDirectory: true),
+                    manifest: manifest,
                     relativePath: relative,
                     against: URL(fileURLWithPath: "\(root)/\(item)"),
                     compareMetadata: false
@@ -4739,29 +6188,57 @@ final class ProfileEngine {
     }
 
     private func resetSystemStateIsEmpty(_ keywords: [String]) -> Bool {
+        _ = keywords
         var residual = 0
+        var churnResidual = 0
         var readable = true
-        for spec in systemRoots {
+        let specs = currentSystemRoots()
+        if !lastSystemRootDiscoverySucceeded {
+            readable = false
+            log("final post-identity reset verification: Safari container discovery was incomplete")
+        }
+        for spec in specs {
             switch resolveSystemRoot(spec.root) {
             case .absent:
+                continue
+            case .denied:
+                log("final post-identity reset verification: \(spec.label) DENIED (sandbox) — skipped")
                 continue
             case .inaccessible:
                 readable = false
                 log("final post-identity reset verification: \(spec.label) is inaccessible")
             case .accessible(let root):
-                guard let entries = listDir(root) else {
-                    readable = false
-                    log("final post-identity reset verification: \(spec.label) became unreadable")
-                    continue
+                if spec.registeredContainer {
+                    let count = payloadEntryCount(root)
+                    if count == Int.max {
+                        readable = false
+                        log("final post-identity reset verification: \(spec.label) became unreadable")
+                    } else {
+                        residual += count
+                    }
+                } else if let daemon = spec.daemon {
+                    // Entries that reappear in a daemon-written shared root are
+                    // churn from the very writers the identity batch restarts
+                    // (usernoted/apsd/splashboardd/cookied…), not leftover
+                    // account state — logged, never a reset failure. The reset
+                    // phase itself already verified these roots empty before
+                    // the batch ran.
+                    if let entries = listDir(root), !entries.isEmpty {
+                        churnResidual += entries.count
+                        log("final post-identity reset verification: \(spec.label) reappeared (\(entries.count) entr\(entries.count == 1 ? "y" : "ies")) — \(daemon) churn, ignored")
+                    }
+                } else {
+                    guard let entries = listDir(root) else {
+                        readable = false
+                        log("final post-identity reset verification: \(spec.label) became unreadable")
+                        continue
+                    }
+                    residual += entries.count
                 }
-                residual += entries.filter { entry in
-                    let lower = entry.lowercased()
-                    return keywords.contains(where: { lower.contains($0) })
-                }.count
             }
         }
         let empty = readable && residual == 0
-        log("final post-identity system reset verification: \(empty ? "PASS" : "FAIL") (\(residual) residual target entries)")
+        log("final post-identity system reset verification: \(empty ? "PASS" : "FAIL") (\(residual) residual shared-state entries\(churnResidual > 0 ? ", \(churnResidual) churn reappearance(s) ignored" : ""))")
         return empty
     }
 
@@ -4794,10 +6271,14 @@ final class ProfileEngine {
         return empty
     }
 
-    private func archivedSystemEntryCount(in dir: String) -> Int {
-        systemRoots.reduce(0) { partial, spec in
-            partial + (listDir("\(dir)/system/\(spec.label)")?.count ?? 0)
+    private func archivedSystemEntryCount(in dir: String) -> Int? {
+        guard let labels = listDir("\(dir)/system") else { return nil }
+        var total = 0
+        for label in labels {
+            guard let entries = listDir("\(dir)/system/\(label)") else { return nil }
+            total += entries.count
         }
+        return total
     }
 
     // Capture everything the nuke removes into `dir` WITHOUT deleting the
@@ -4815,11 +6296,14 @@ final class ProfileEngine {
         requireAuthenticatedSession: Bool = true,
         reserveWritableKeychainAccess: Bool = false
     ) -> (outcome: ProfileSaveOutcome, matched: [MatchedContainer]) {
+        let operationStarted = ProcessInfo.processInfo.systemUptime
         var out = ProfileSaveOutcome()
         defer {
             for error in out.errors {
                 log("capture error: \(error)")
             }
+            let elapsed = ProcessInfo.processInfo.systemUptime - operationStarted
+            log(String(format: "timing: capture %.3fs", elapsed))
         }
         do {
             try fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
@@ -4827,7 +6311,7 @@ final class ProfileEngine {
             out.errors.append("profile directory create failed: \(error.localizedDescription)")
             return (out, [])
         }
-        log("[GE-STAGE-CAP-01] capture begin '\(target.label)' → \(dir)")
+        log("=== capture '\(target.label)' → \(dir) ===")
 
         // fd headroom for the parallel copy storm: iOS apps start with a
         // low NOFILE soft limit, and dozens of concurrent copyItem + dir
@@ -4856,6 +6340,9 @@ final class ProfileEngine {
         }
         if scope.entitlementSources == 0 {
             out.errors.append("target signed entitlements could not be read")
+        }
+        if scope.discoveryComplete != true {
+            out.errors.append("target bundle and extension scope could not be enumerated completely")
         }
         if scope.keychainGroups.isEmpty {
             out.errors.append("target keychain access groups could not be resolved")
@@ -4928,6 +6415,9 @@ final class ProfileEngine {
             appIdentifiers: Set(scope.bundleIdentifiers),
             groupIdentifiers: Set(scope.appGroupIdentifiers)
         )
+        if !lastContainerScanSucceeded {
+            out.errors.append("container discovery was incomplete")
+        }
         out.containersCaptured = matched.count
         if let first = matched.first(where: { !$0.isGroup }) {
             out.bundleID = first.identifier
@@ -4940,23 +6430,13 @@ final class ProfileEngine {
             }
             let tag = mc.isGroup ? "group" : "app"
             let dst = "\(dir)/containers/\(tag)/\(mc.identifier)"
-            let expected = containerPayloadFileCount(mc.path)
-            _ = copyTree(src: mc.path, dst: dst)
-            lastCopyFailed = lastCopyFailed.filter { failure in
-                guard let relativePath = relativeContainerPath(failure.path, root: mc.path) else {
-                    return true
-                }
-                return !isVolatileContainerRelativePath(relativePath)
-            }
-            let pruned = pruneVolatileContainerEntries(at: dst)
-            let captured = containerPayloadFileCount(dst)
-            out.containerItems += captured
+            let copied = copyTree(src: mc.path, dst: dst)
             var dstSt = stat()
             let dstExists = lstat(dst, &dstSt) == 0
             if !dstExists || !lastCopyFailed.isEmpty {
-                out.errors.append("container capture incomplete for \(mc.identifier) (\(captured) archived, \(lastCopyFailed.count) unresolved paths)")
+                out.errors.append("container capture incomplete for \(mc.identifier) (\(lastCopyFailed.count) unresolved paths)")
             }
-            log("containers: captured \(mc.identifier) (\(captured) archived, \(expected) observed before copy, \(pruned) volatile pruned)")
+            log("containers: captured \(mc.identifier) (\(copied) copy unit(s); exact item count follows from manifest)")
         }
 
         // a woken target rewrites its container mid-capture — kill again
@@ -5005,6 +6485,20 @@ final class ProfileEngine {
             out.errors.append("keychain synchronization-state archive failed")
         }
 
+        // APNs per-topic token rows (com.apple.apsd genp). Written before
+        // the manifest so the inventory covers it; zero rows is valid (device
+        // may not have registered yet) — the restore then degrades to the
+        // purge-only semantics of a fresh registration.
+        killDaemon("apsd")
+        let apnRows = captureAPNRows()
+        out.apnCaptured = apnRows.count
+        if !lastAPNCaptureSucceeded {
+            out.errors.append("APN token capture failed")
+        }
+        if !writeJSONArray(apnRows, to: "\(dir)/apn.json") {
+            out.errors.append("APN token archive failed")
+        }
+
         // Capture ancillary state without mutating the live device. Deletion is
         // a separate phase and happens only after the archive verifies.
         out.systemCaptured = captureAndWipeSystemDirs(
@@ -5018,38 +6512,65 @@ final class ProfileEngine {
         )
         if !lastSystemOperationSucceeded { out.errors.append("system state capture failed") }
         if !lastCookieOperationSucceeded { out.errors.append("cookie capture failed") }
-        if !lastTCCOperationSucceeded { out.errors.append("TCC capture failed") }
+        if !ProfileEngine.tccHandlingDisabled {
+            if !lastTCCOperationSucceeded { out.errors.append("TCC capture failed") }
+            if !fm.fileExists(atPath: "\(dir)/tcc.json") { out.errors.append("TCC archive was not written") }
+        }
         if !fm.fileExists(atPath: "\(dir)/cookies.json") { out.errors.append("cookie archive was not written") }
-        if !fm.fileExists(atPath: "\(dir)/tcc.json") { out.errors.append("TCC archive was not written") }
-        if archivedSystemEntryCount(in: dir) < out.systemCaptured {
-            out.errors.append("system state archive incomplete")
+        if let archivedSystemCount = archivedSystemEntryCount(in: dir) {
+            if archivedSystemCount < out.systemCaptured {
+                out.errors.append("system state archive incomplete")
+            }
+        } else {
+            out.errors.append("system state archive is unreadable")
+        }
+
+        // Install fingerprint: recorded before the manifest so timestamps.json
+        // and the iTunesMetadata copies hash into the archive.
+        let fingerprintCapture = captureInstallFingerprint(
+            dir: dir,
+            matched: matched,
+            bundleIdentifiers: Set(scope.bundleIdentifiers)
+        )
+        if !fingerprintCapture.ok {
+            out.errors.append("install fingerprint capture failed")
         }
 
         let databaseInputs = archiveDatabaseInputs()
+        var createdManifest: ProfileArchiveManifest?
+        let manifestStarted = ProcessInfo.processInfo.systemUptime
         if !databaseInputs.contains(where: { $0.identifier == "keychain" }) {
             out.errors.append("keychain schema could not be fingerprinted")
         } else {
             do {
-                log("[GE-STAGE-CAP-07] manifest build begin items=\(out.containerItems) kc=\(out.keychainCaptured) dir=\(dir)")
-                _ = try ProfileArchiveManifestStore.create(
+                createdManifest = try ProfileArchiveManifestStore.create(
                     at: URL(fileURLWithPath: dir, isDirectory: true),
                     target: target.label,
                     databaseInputs: databaseInputs
                 )
-                log("[GE-STAGE-CAP-08] manifest written")
+                if let createdManifest {
+                    out.containerItems = manifestedContainerItemCount(createdManifest)
+                }
             } catch {
                 out.errors.append("manifest creation failed: \(error.localizedDescription)")
             }
         }
+        log(String(
+            format: "timing: archive hash + stability %.3fs",
+            ProcessInfo.processInfo.systemUptime - manifestStarted
+        ))
         if fm.fileExists(atPath: "\(dir)/\(ProfileArchiveManifestStore.fileName)") {
-            log("[GE-STAGE-CAP-09] manifest verify begin")
+            // create() already hashed every archived byte and completed an
+            // exact metadata stability walk. Repeating the byte inventory here
+            // adds no coverage; retain all semantic, schema and payload checks.
             out.errors.append(contentsOf: preflightProfileArchive(
                 target: target,
                 dir: dir,
                 requireAuthenticatedSession: requireAuthenticatedSession,
-                strictLiveApplicability: true
+                strictLiveApplicability: true,
+                validateManifestDatabases: false,
+                verifyManifestInventory: false
             ))
-            log("[GE-STAGE-CAP-10] manifest verify finished errors=\(out.errors.count)")
         } else {
             out.errors.append("manifest was not written")
         }
@@ -5067,13 +6588,18 @@ final class ProfileEngine {
 
         out.archiveVerified = out.containersCaptured > 0 && out.errors.isEmpty
         out.verified = out.archiveVerified
-        log("[GE-STAGE-CAP-11] capture done (containers=\(out.containersCaptured) kc=\(out.keychainCaptured) verified=\(out.verified))")
+        log("=== capture done (containers=\(out.containersCaptured) kc=\(out.keychainCaptured) verified=\(out.verified)) ===")
         return (out, matched)
     }
 
     // SAVE = capture everything the nuke removes into `dir`, then remove it.
     // Device leaves clean with a fresh identity; the profile holds the old one.
     func saveProfile(target: ProfileTargetDef, dir: String) -> ProfileSaveOutcome {
+        let operationStarted = ProcessInfo.processInfo.systemUptime
+        defer {
+            let elapsed = ProcessInfo.processInfo.systemUptime - operationStarted
+            log(String(format: "timing: save transaction %.3fs", elapsed))
+        }
         guard !RemoteCall.launchdRemoteCallRequiresReboot()
             || RemoteCall.repairLaunchdResidueIfNeeded() else {
             var out = ProfileSaveOutcome()
@@ -5109,13 +6635,11 @@ final class ProfileEngine {
             if !saveOuterChurnStopped { stopSaveOuterChurn() }
             if !saveOuterTargetStopped { _ = saveOuterTargetSentinel.stop() }
         }
-        log("[GE-STAGE-SAVE-01] capture begin target=\(target.label)")
         var (out, matched) = captureState(
             target: target,
             dir: dir,
             reserveWritableKeychainAccess: true
         )
-        log("[GE-STAGE-SAVE-02] capture returned archiveVerified=\(out.archiveVerified) errors=\(out.errors.count) kc=\(out.keychainCaptured) items=\(out.containerItems)")
         guard out.archiveVerified else {
             let outerRelaunches = saveOuterTargetSentinel.killCount()
             if outerRelaunches > 0 {
@@ -5177,7 +6701,6 @@ final class ProfileEngine {
             return out
         }
         // now the deletion half: full keychain sweep + container wipes
-        log("[GE-STAGE-SAVE-03] destructive reset begin")
         out.keychainDeleted = sweepKeychain(target.keywords, groups: scope.keychainGroups, tombstones: false)
         if !lastKeychainSweepSucceeded {
             let detail = lastKeychainSweepFailure.map { ": \($0)" } ?? ""
@@ -5185,6 +6708,13 @@ final class ProfileEngine {
             out.verified = false
             log("=== save aborted: keychain transaction failed before container cleanup ===")
             return out
+        }
+        // APN token rows are outside the target's keyword/group scope — sweep
+        // them explicitly so the saved profile leaves the device fresh and the
+        // next registration mints fresh tokens.
+        _ = sweepAPNRows()
+        if !lastAPNSweepSucceeded {
+            out.errors.append("APN token sweep failed")
         }
         out.liveStateModified = true
         killDaemon("containermanagerd")
@@ -5207,19 +6737,16 @@ final class ProfileEngine {
         if !systemDeleteOK { out.errors.append("system state deletion failed") }
         if !cookieDeleteOK { out.errors.append("cookie deletion failed") }
         if !tccDeleteOK { out.errors.append("TCC deletion failed") }
-        // verify the complete payload surface, including non-skeleton
-        // top-level entries that the old check missed.
-        var leftover = 0
-        for mc in matched {
-            let n = payloadEntryCount(mc.path)
-            leftover += n == Int.max ? 1 : n
+        // Install fingerprint: parity with the nuke's leave-clean rotation —
+        // surviving surfaces stamped fresh, iTunesMetadata removed from the
+        // bundle container.
+        let fingerprintRotation = rotateLiveInstallFingerprint(
+            matched: matched,
+            bundleIdentifiers: Set(scope.bundleIdentifiers)
+        )
+        if fingerprintRotation.failed > 0 {
+            out.errors.append("install fingerprint reset left \(fingerprintRotation.failed) failure(s)")
         }
-        log("verify containers: \(leftover == 0 ? "PASS" : "FAIL (\(leftover) leftovers)")")
-        if leftover != 0 {
-            out.errors.append("container reset left \(leftover) payload item(s)")
-        }
-
-        log("[GE-STAGE-SAVE-04] reset payload done; rotating identifiers")
         // Rotate the LSD identifiers too. Stage MobileGestalt first, then stop
         // both runtime cache owners with one checked manager operation after
         // every plist write is complete.
@@ -5244,7 +6771,8 @@ final class ProfileEngine {
             for key in archivedIdentifiers.keys { freshIdentifiers[key] = UUID().uuidString }
             let identityApply = applyIdentifiers(
                 freshIdentifiers,
-                expectedGestalt: gestaltWriteOK ? freshGestalt : nil
+                expectedGestalt: gestaltWriteOK ? freshGestalt : nil,
+                additionalDaemons: protectedCacheDaemons
             )
             if !identityApply.identifiersOK {
                 out.errors.append("idfv/idfa rotation failed")
@@ -5257,6 +6785,13 @@ final class ProfileEngine {
                 out.requiresReboot = true
                 out.errors.append("identity daemon reload requires a reboot")
             }
+            let failedDaemons = identityApply.additionalDaemons
+                .filter { !$0.value }
+                .map { $0.key }
+                .sorted()
+            if !failedDaemons.isEmpty {
+                out.errors.append("protected daemon invalidation failed: \(failedDaemons.joined(separator: ", "))")
+            }
         }
 
         var finalLeftover = 0
@@ -5265,8 +6800,8 @@ final class ProfileEngine {
             finalLeftover += count == Int.max ? 1 : count
         }
         log("final post-identity container reset verification: \(finalLeftover == 0 ? "PASS" : "FAIL") (\(finalLeftover) residual payload items)")
-        if finalLeftover != 0 && leftover == 0 {
-            out.errors.append("container state reappeared after identity activation")
+        if finalLeftover != 0 {
+            out.errors.append("container reset left or recreated \(finalLeftover) payload item(s)")
         }
         let finalSystemResetOK = resetSystemStateIsEmpty(target.keywords)
         if !finalSystemResetOK {
@@ -5276,7 +6811,13 @@ final class ProfileEngine {
         if !finalCookieResetOK {
             out.errors.append("cookie state reappeared after identity activation")
         }
-        let finalTCCResetOK = resetTCCStateIsEmpty(target.keywords)
+        let finalTCCResetOK: Bool
+        if ProfileEngine.tccHandlingDisabled {
+            log("final post-identity TCC reset verification skipped (handling disabled)")
+            finalTCCResetOK = true
+        } else {
+            finalTCCResetOK = resetTCCStateIsEmpty(target.keywords)
+        }
         if !finalTCCResetOK {
             out.errors.append("TCC state reappeared after identity activation")
         }
@@ -5298,7 +6839,6 @@ final class ProfileEngine {
         log("verify target stayed dead during reset: \(targetStayedDead ? "PASS" : "FAIL (\(resetRelaunches) relaunch(es) killed)")")
         out.verified = out.archiveVerified
             && lastKeychainSweepSucceeded
-            && leftover == 0
             && finalLeftover == 0
             && residual == 0
             && targetStayedDead
@@ -5332,7 +6872,7 @@ final class ProfileEngine {
                 || saveOuterRelaunches > 0
             if resetRelaunches == 0 && saveOuterRelaunches == 0 {
                 clearPasteboard()
-                log("[GE-STAGE-SAVE-05] save done verified=true")
+                log("=== save done (verified=true) ===")
                 return out
             }
             out.verified = false
@@ -5349,7 +6889,6 @@ final class ProfileEngine {
         // device between accounts: restore the snapshot immediately and keep
         // the verified archive available as the newly saved profile.
         out.rollbackAttempted = true
-        log("[GE-STAGE-SAVE-90] reset verification failed; rollback begin")
         log("save transaction: reset verification failed; restoring captured state")
         let activeRollbackSentinel = rollbackTargetSentinel ?? resetTargetSentinel
         let rollbackRelaunchBaseline = activeRollbackSentinel.killCount()
@@ -5416,7 +6955,7 @@ final class ProfileEngine {
             }
             log("save transaction: reset and automatic rollback both failed; profile archive preserved")
         }
-        log("[GE-STAGE-SAVE-91] save done verified=false rollback=\(out.rollbackSucceeded)")
+        log("=== save done (verified=false rollback=\(out.rollbackSucceeded)) ===")
         return out
     }
 
@@ -5508,34 +7047,89 @@ final class ProfileEngine {
         return out
     }
 
+    // Install a freshly verified capture over an existing profile with
+    // same-volume renames. The old archive remains available until the new
+    // one is in place, so this also replaces the separate pre-switch
+    // checkpoint without weakening rollback safety.
+    private func installCapturedProfileArchive(
+        stagedDir: String,
+        destinationDir: String
+    ) -> String? {
+        let backupDir = "\(destinationDir).switch-backup-\(UUID().uuidString)"
+        let hadDestination = fm.fileExists(atPath: destinationDir)
+        if hadDestination {
+            do {
+                try fm.moveItem(atPath: destinationDir, toPath: backupDir)
+            } catch {
+                return "active profile check-in could not preserve its previous snapshot: \(error.localizedDescription)"
+            }
+        }
+
+        do {
+            try fm.moveItem(atPath: stagedDir, toPath: destinationDir)
+        } catch {
+            if hadDestination {
+                do {
+                    try fm.moveItem(atPath: backupDir, toPath: destinationDir)
+                } catch {
+                    return "active profile check-in install failed (\(error.localizedDescription)); previous snapshot recovery also failed at \(backupDir)"
+                }
+            }
+            return "active profile check-in install failed: \(error.localizedDescription)"
+        }
+
+        if hadDestination {
+            do {
+                try fm.removeItem(atPath: backupDir)
+            } catch {
+                // The verified replacement is installed and is the rollback
+                // source. A stale backup is a cleanup issue, not a reason to
+                // mutate live state or repeat the capture.
+                log("switch check-in: old backup cleanup deferred at \(backupDir): \(error.localizedDescription)")
+            }
+        }
+        return nil
+    }
+
     // SWITCH = nuke current WITHOUT saving, then restore the profile at `dir`.
     private func applyProfile(
         target: ProfileTargetDef,
         dir: String,
         requireAuthenticatedSession: Bool,
         strictLiveApplicability: Bool,
-        manifestPreflightAlreadyPassed: Bool = false,
         preMutationFreshnessCheck: (() -> Bool)? = nil
     ) -> ProfileSwitchOutcome {
+        let operationStarted = ProcessInfo.processInfo.systemUptime
+        defer {
+            let elapsed = ProcessInfo.processInfo.systemUptime - operationStarted
+            log(String(format: "timing: apply %.3fs", elapsed))
+        }
         var out = ProfileSwitchOutcome()
-        if !manifestPreflightAlreadyPassed {
-            let strictPreflight = preflightProfileArchive(
-                target: target,
-                dir: dir,
-                requireAuthenticatedSession: requireAuthenticatedSession,
-                strictLiveApplicability: strictLiveApplicability
+        let preflightStarted = ProcessInfo.processInfo.systemUptime
+        let strictPreflight = preflightProfileArchive(
+            target: target,
+            dir: dir,
+            requireAuthenticatedSession: requireAuthenticatedSession,
+            strictLiveApplicability: strictLiveApplicability
+        )
+        log(String(
+            format: "timing: destination preflight %.3fs",
+            ProcessInfo.processInfo.systemUptime - preflightStarted
+        ))
+        if !strictPreflight.isEmpty {
+            out.errors.append(contentsOf: strictPreflight)
+            log("switch aborted by manifest preflight: \(strictPreflight.joined(separator: "; "))")
+            return out
+        }
+        let archiveManifest: ProfileArchiveManifest
+        do {
+            archiveManifest = try ProfileArchiveManifestStore.load(
+                at: URL(fileURLWithPath: dir, isDirectory: true)
             )
-            if !strictPreflight.isEmpty {
-                out.errors.append(contentsOf: strictPreflight)
-                log("switch aborted by manifest preflight: \(strictPreflight.joined(separator: "; "))")
-                return out
-            }
-        } else {
-            // switchToProfile() hashed and validated this exact destination
-            // immediately before capturing the rollback snapshot. The profile
-            // directory is not touched in between; re-inventorying every file
-            // here only repeated a full SHA-256 pass and doubled switch time.
-            log("[GE-PERF] applyProfile: destination preflight reused (no second archive hash)")
+            out.containerItems = manifestedContainerItemCount(archiveManifest)
+        } catch {
+            out.errors.append("validated profile manifest could not be reopened: \(error.localizedDescription)")
+            return out
         }
         var liveApplicabilityErrors: [String] = []
         log("=== switch '\(target.label)' → profile at \(dir) ===")
@@ -5569,7 +7163,8 @@ final class ProfileEngine {
         let scope = authScope(for: target, profileDir: dir)
         out.resolvedKeychainGroups = scope.keychainGroups.count
         out.resolvedAppGroups = scope.appGroupIdentifiers.count
-        if scope.bundleIdentifiers.isEmpty || scope.entitlementSources == 0 || scope.keychainGroups.isEmpty {
+        if scope.bundleIdentifiers.isEmpty || scope.entitlementSources == 0 || scope.keychainGroups.isEmpty
+            || scope.discoveryComplete != true {
             out.errors.append("profile authentication scope is missing or invalid")
         }
         let archived = archivedContainers(in: dir)
@@ -5581,6 +7176,9 @@ final class ProfileEngine {
             appIdentifiers: Set(scope.bundleIdentifiers),
             groupIdentifiers: Set(scope.appGroupIdentifiers)
         )
+        if !lastContainerScanSucceeded {
+            liveApplicabilityErrors.append("current container discovery was incomplete")
+        }
         var currentByKey: [String: MatchedContainer] = [:]
         for mc in matched {
             let tag = mc.isGroup ? "group" : "app"
@@ -5617,13 +7215,40 @@ final class ProfileEngine {
             archivedAuxiliaryRows = []
             out.errors.append("profile keychain_aux.json is corrupt")
         }
-        let expectedSystem = archivedSystemEntryCount(in: dir)
+        let expectedSystem: Int
+        if let count = archivedSystemEntryCount(in: dir) {
+            expectedSystem = count
+        } else {
+            expectedSystem = 0
+            out.errors.append("profile system archive is unreadable")
+        }
         let cookieRows = archivedJSONRows(at: "\(dir)/cookies.json")
-        let tccRows = archivedJSONRows(at: "\(dir)/tcc.json")
+        // TCC handling is disabled: a missing tcc.json is expected for new
+        // archives; legacy rows are tolerated but never restored.
+        let tccRows: [[String: Any]]? = ProfileEngine.tccHandlingDisabled
+            ? (archivedJSONRows(at: "\(dir)/tcc.json") ?? [])
+            : archivedJSONRows(at: "\(dir)/tcc.json")
         if cookieRows == nil { out.errors.append("profile cookies.json is corrupt") }
-        if tccRows == nil { out.errors.append("profile tcc.json is corrupt") }
+        if !ProfileEngine.tccHandlingDisabled, tccRows == nil {
+            out.errors.append("profile tcc.json is corrupt")
+        }
         let expectedCookies = cookieRows?.count ?? 0
         let expectedTCC = tccRows?.count ?? 0
+
+        // APN token rows are optional for legacy profiles: absent file means
+        // the switch degrades to purge-only (fresh registration, no link).
+        let archivedAPNRows: [[String: Any]]
+        if fm.fileExists(atPath: "\(dir)/apn.json") {
+            if let rows = archivedJSONRows(at: "\(dir)/apn.json") {
+                archivedAPNRows = rows
+            } else {
+                archivedAPNRows = []
+                out.errors.append("profile apn.json is corrupt")
+            }
+        } else {
+            archivedAPNRows = []
+            log("apn: legacy profile without archived token rows; activation degrades to purge-only")
+        }
 
         guard out.errors.isEmpty else {
             log("=== switch aborted by profile preflight: \(out.errors.joined(separator: "; ")) ===")
@@ -5686,6 +7311,14 @@ final class ProfileEngine {
             if strictLiveApplicability { return out }
             log("rollback: keychain sweep failed; continuing container/system/cookie/TCC recovery")
         }
+        // APN token rows: purge current so the restore below applies the
+        // profile's own rows (every activation = purge current + restore own).
+        _ = sweepAPNRows()
+        if !lastAPNSweepSucceeded {
+            out.errors.append("APN token sweep failed")
+            if strictLiveApplicability { return out }
+            log("rollback: APN token sweep failed; continuing recovery")
+        }
         out.liveStateModified = true
         killDaemon("containermanagerd")
         killChurnDaemons()
@@ -5737,6 +7370,15 @@ final class ProfileEngine {
         out.keychainRestored = restoredKeychain.main
         out.keychainAuxRestored = restoredKeychain.auxiliary
 
+        // APN token rows: the purge already ran in the nuke half; restoring
+        // the archived set returns this profile's own tokens to the live DB so
+        // the next registration serves them (per-account token stability).
+        out.apnRestored = restoreAPNRows(archivedAPNRows, reloadRegistry: false)
+        out.apnRegistryReloaded = false
+        if !lastAPNRestoreSucceeded {
+            out.errors.append("APN token restore did not verify (UUID readback mismatch)")
+        }
+
         // containers: write into the CURRENT container for each identifier
         // (UUIDs change across reinstalls; the metadata identifier is stable).
         // Native-first, mirroring the save: the just-wiped container is nearly
@@ -5751,8 +7393,8 @@ final class ProfileEngine {
             var n = copyContainerPayload(src: src, dst: mc.path)
             // dst-side refusals: open ONLY the failed items' parent dirs
             // (never the whole container), then retry the missing items.
-            // Unreadable stragglers get a full mode/flags/size post-mortem —
-            // cache files regenerate, a mystery doesn't deserve a storm.
+            // Unreadable stragglers get a full mode/flags/size post-mortem;
+            // every archived item remains required, including caches.
             if !lastCopyFailed.isEmpty {
                 log("containers: \(lastCopyFailed.count) dst-side refusal(s) — opening parent dir(s), retrying")
                 let parents = Set(lastCopyFailed.map { (mc.path + String($0.path.dropFirst(src.count)) as NSString).deletingLastPathComponent })
@@ -5779,20 +7421,12 @@ final class ProfileEngine {
                     }
                 }
             }
-            out.containerItems += n
-            log("containers: restored \(n) item(s) into \(mc.identifier)")
-            // write-verify: every profile item present + registration
-            // metadata intact (checked explicitly — the metadata dir isn't
-            // a file, so arithmetic lies by one)
-            let srcCount = containerPayloadFileCount(src)
-            let dstCount = containerPayloadFileCount(mc.path)
+            log("containers: restored \(n) copy unit(s) into \(mc.identifier); final manifest verification pending")
+            // Registration metadata belongs to the current allocation and is
+            // verified separately. The complete payload is SHA-verified once,
+            // after identity activation, so daemon rewrites are covered too.
             var registrationOK = registrationMetadataIsValid(mc.path, identifier: mc.identifier)
-            log("verify restore \(mc.identifier): \(dstCount)/\(srcCount) profile items at dst, metadata \(registrationOK ? "intact" : "INVALID")")
-            if dstCount < srcCount {
-                containerRestoreOK = false
-                out.errors.append("restore incomplete for \(mc.identifier) (\(dstCount)/\(srcCount))")
-                log("verify restore \(mc.identifier): FAIL (\(srcCount - dstCount) item(s) missing)")
-            }
+            log("verify restore \(mc.identifier): metadata \(registrationOK ? "intact" : "INVALID")")
             if !registrationOK {
                 // Rebase archived metadata onto the current container UUID;
                 // never copy an old allocation UUID verbatim after reinstall.
@@ -5812,85 +7446,51 @@ final class ProfileEngine {
                     log("verify restore \(mc.identifier): metadata repair failed")
                 }
             }
-            let relative = "containers/\(item.tag)/\(item.identifier)"
-            let ignoredRegistrationPaths = Set(essentialNames.map { "\(relative)/\($0)" })
-            let integrityIssues = ProfileArchiveManifestStore.validateRestoredSubtree(
-                at: URL(fileURLWithPath: dir, isDirectory: true),
-                relativePath: relative,
-                against: URL(fileURLWithPath: mc.path, isDirectory: true),
-                ignoredRelativePaths: ignoredRegistrationPaths,
-                ignoredRelativePathPredicate: { path in
-                    let prefix = relative + "/"
-                    guard path.hasPrefix(prefix) else { return false }
-                    return self.isVolatileContainerRelativePath(String(path.dropFirst(prefix.count)))
-                },
-                compareMetadata: false
-            ).filter { $0.severity == .error }
-            if !integrityIssues.isEmpty {
-                containerRestoreOK = false
-                out.errors.append(
-                    "restore integrity mismatch for \(mc.identifier): "
-                        + integrityIssues.map(\.message).joined(separator: "; ")
-                )
-            }
         }
 
         // system dirs + cookies + tcc
         out.systemRestored = restoreSystemDirs(archive: "\(dir)/system")
-        var systemIntegrityOK = lastSystemOperationSucceeded
-        for spec in systemRoots {
-            let archivedItems = listDir("\(dir)/system/\(spec.label)") ?? []
-            let root: String
-            switch resolveSystemRoot(spec.root) {
-            case .absent where archivedItems.isEmpty:
-                continue
-            case .absent:
-                systemIntegrityOK = false
-                out.errors.append("system restore destination absent for \(spec.label)")
-                continue
-            case .inaccessible:
-                systemIntegrityOK = false
-                out.errors.append("system restore destination unavailable for \(spec.label)")
-                continue
-            case .accessible(let resolvedRoot):
-                root = resolvedRoot
-            }
-            let expectedNames = Set(archivedItems)
-            let actualNames = Set(matchedSystemEntries(root: root, keywords: target.keywords))
-            if expectedNames != actualNames {
-                systemIntegrityOK = false
-                out.errors.append(
-                    "system restore entry set mismatch for \(spec.label) "
-                        + "(expected \(expectedNames.count), found \(actualNames.count))"
-                )
-            }
-            for item in archivedItems {
-                let relative = "system/\(spec.label)/\(item)"
-                let issues = ProfileArchiveManifestStore.validateRestoredSubtree(
-                    at: URL(fileURLWithPath: dir, isDirectory: true),
-                    relativePath: relative,
-                    against: URL(fileURLWithPath: "\(root)/\(item)"),
-                    compareMetadata: false
-                ).filter { $0.severity == .error }
-                if !issues.isEmpty {
-                    systemIntegrityOK = false
-                    out.errors.append(
-                        "system restore mismatch \(spec.label)/\(item): "
-                            + issues.map(\.message).joined(separator: "; ")
-                    )
-                }
-            }
+        let systemIntegrityOK = lastSystemOperationSucceeded
+        let hasFullCookieSnapshot = archiveManifest.entries.contains {
+            $0.relativePath == "system/safari-cookies"
+                || $0.relativePath.hasPrefix("system/safari-cookies/")
         }
-        out.cookiesRestored = restoreCookies(archive: dir, keywords: target.keywords)
-        let cookieRestoreOK = lastCookieOperationSucceeded
+        let cookieRestoreOK: Bool
+        if hasFullCookieSnapshot {
+            // Cookies.binarycookies was restored byte-for-byte as part of the
+            // complete shared Cookies root. Rebuilding it from JSON would alter
+            // the file and defeat exact manifest verification.
+            out.cookiesRestored = expectedCookies
+            lastCookieOperationSucceeded = true
+            cookieRestoreOK = true
+        } else {
+            // Compatibility path for profiles captured before full shared-web
+            // snapshots were introduced.
+            out.cookiesRestored = restoreCookies(archive: dir, keywords: target.keywords)
+            cookieRestoreOK = lastCookieOperationSucceeded
+        }
         out.tccRestored = restoreTCC(archive: dir, keywords: target.keywords)
         let tccRestoreOK = lastTCCOperationSucceeded
         let systemOK = systemIntegrityOK && out.systemRestored == expectedSystem
         let cookiesOK = cookieRestoreOK && out.cookiesRestored == expectedCookies
-        let tccOK = tccRestoreOK && out.tccRestored == expectedTCC
+        let tccOK = ProfileEngine.tccHandlingDisabled
+            || (tccRestoreOK && out.tccRestored == expectedTCC)
         if !systemOK { out.errors.append("system state restore incomplete (\(out.systemRestored)/\(expectedSystem))") }
         if !cookiesOK { out.errors.append("cookie restore incomplete (\(out.cookiesRestored)/\(expectedCookies))") }
         if !tccOK { out.errors.append("TCC restore incomplete (\(out.tccRestored)/\(expectedTCC))") }
+
+        // Install fingerprint replay: exact recorded dates for every surviving
+        // surface + iTunesMetadata symmetry. Runs after every content write
+        // (container copy, registration rebasing, system restore) so nothing
+        // later rewrites the stamps; identity activation touches only MG/lsd.
+        let fingerprintRestore = restoreInstallFingerprint(
+            dir: dir,
+            currentByKey: currentByKey,
+            bundleIdentifiers: Set(scope.bundleIdentifiers)
+        )
+        if fingerprintRestore.failed > 0 {
+            out.errors.append("install fingerprint restore left \(fingerprintRestore.failed) failure(s)")
+        }
 
         // Stage the archived MobileGestalt payload before touching identifier
         // stores. applyIdentifiers then reloads lsd and the helper together and
@@ -5909,7 +7509,8 @@ final class ProfileEngine {
         if let savedIdentifiers = identity?.identifiers, !savedIdentifiers.isEmpty {
             let identityApply = applyIdentifiers(
                 savedIdentifiers,
-                expectedGestalt: stagedGestalt
+                expectedGestalt: stagedGestalt,
+                additionalDaemons: protectedCacheDaemons
             )
             if !identityApply.identifiersOK {
                 out.errors.append("idfv/idfa restore failed")
@@ -5922,6 +7523,18 @@ final class ProfileEngine {
                 out.requiresReboot = true
                 out.errors.append("identity daemon reload requires a reboot")
             }
+            out.apnRegistryReloaded = identityApply.additionalDaemons["apsd"] == true
+            lastAPNRegistryReloaded = out.apnRegistryReloaded
+            let failedDaemons = identityApply.additionalDaemons
+                .filter { !$0.value }
+                .map { $0.key }
+                .sorted()
+            if !failedDaemons.isEmpty {
+                out.errors.append("protected daemon invalidation failed during restore: \(failedDaemons.joined(separator: ", "))")
+            }
+            if !out.apnRegistryReloaded {
+                log("apn: registry reload failed in the shared daemon batch; restored rows remain verified in DB")
+            }
         } else {
             out.errors.append("profile identifier archive is empty or invalid")
         }
@@ -5931,9 +7544,10 @@ final class ProfileEngine {
             log("gestalt: staged restore did not reach a verified runtime reload")
         }
 
-        // Final flushes so nothing rewrites restored state from RAM.
-        killDaemon("cfprefsd")
-        killDaemon("securityd")
+        // The shared identity/protected-daemon batch above exit-proved the old
+        // cfprefsd and securityd instances after every restore write committed.
+        // Do not start a second launchd session or signal their fresh clean
+        // replacements here.
 
         // Force the keychain service through an actual SecItem request, then
         // verify after that synchronous adoption point. The old verifier read
@@ -5974,17 +7588,26 @@ final class ProfileEngine {
             && keychainRowsMatchExactly(expected: archivedAuxiliaryRows, actual: restoredAuxiliaryRows)
         log("verify keychain exact rows after securityd adoption: \(keychainAfterAdoptionOK ? "PASS (stable across two reads)" : "FAIL")")
 
+        let finalIntegrityStarted = ProcessInfo.processInfo.systemUptime
         let finalContainerErrors = finalRestoredContainerErrors(
             target: target,
-            dir: dir,
             scope: scope,
-            archived: archived
+            archived: archived,
+            manifest: archiveManifest
         )
         let finalContainersOK = finalContainerErrors.isEmpty
         out.errors.append(contentsOf: finalContainerErrors)
-        let finalSystemErrors = finalRestoredSystemErrors(target: target, dir: dir)
+        let finalSystemErrors = finalRestoredSystemErrors(
+            target: target,
+            dir: dir,
+            manifest: archiveManifest
+        )
         let finalSystemOK = finalSystemErrors.isEmpty
         out.errors.append(contentsOf: finalSystemErrors)
+        log(String(
+            format: "timing: final container + system hash %.3fs",
+            ProcessInfo.processInfo.systemUptime - finalIntegrityStarted
+        ))
         let finalCookiesOK = archivedCookiesMatchCurrentState(
             dir: dir,
             keywords: target.keywords
@@ -5992,10 +7615,16 @@ final class ProfileEngine {
         if !finalCookiesOK {
             out.errors.append("cookie state changed after identity activation")
         }
-        let finalTCCOK = archivedTCCMatchesCurrentState(
-            dir: dir,
-            keywords: target.keywords
-        )
+        let finalTCCOK: Bool
+        if ProfileEngine.tccHandlingDisabled {
+            log("final post-identity TCC verification skipped (handling disabled)")
+            finalTCCOK = true
+        } else {
+            finalTCCOK = archivedTCCMatchesCurrentState(
+                dir: dir,
+                keywords: target.keywords
+            )
+        }
         if !finalTCCOK {
             out.errors.append("TCC state changed after identity activation")
         }
@@ -6048,10 +7677,19 @@ final class ProfileEngine {
         return out
     }
 
-    // SWITCH = capture the current live state into a durable recovery archive,
-    // apply the destination, and automatically restore the recovery archive if
-    // any mutation-phase verification fails.
-    func switchToProfile(target: ProfileTargetDef, dir: String) -> ProfileSwitchOutcome {
+    // SWITCH = capture the current live state once, optionally install that
+    // verified capture as the active profile's check-in, apply the destination,
+    // and restore the same capture if mutation-phase verification fails.
+    func switchToProfile(
+        target: ProfileTargetDef,
+        dir: String,
+        checkInDir: String? = nil
+    ) -> ProfileSwitchOutcome {
+        let operationStarted = ProcessInfo.processInfo.systemUptime
+        defer {
+            let elapsed = ProcessInfo.processInfo.systemUptime - operationStarted
+            log(String(format: "timing: switch transaction %.3fs", elapsed))
+        }
         guard !RemoteCall.launchdRemoteCallRequiresReboot()
             || RemoteCall.repairLaunchdResidueIfNeeded() else {
             var out = ProfileSwitchOutcome()
@@ -6086,11 +7724,21 @@ final class ProfileEngine {
             target: target,
             dir: dir,
             requireAuthenticatedSession: true,
-            strictLiveApplicability: true
+            strictLiveApplicability: true,
+            validateManifestDatabases: false,
+            // This early pass rejects incompatible/malformed profiles before
+            // the recovery capture. applyProfile performs the one complete
+            // SHA inventory immediately before any live-state mutation.
+            verifyManifestInventory: false
         )
         guard destinationErrors.isEmpty else {
             out.errors = destinationErrors
             log("switch transaction: destination preflight failed before live-state capture")
+            return out
+        }
+        if let checkInDir,
+           (checkInDir as NSString).standardizingPath == (dir as NSString).standardizingPath {
+            out.errors.append("active profile check-in destination equals the profile being activated")
             return out
         }
 
@@ -6127,10 +7775,10 @@ final class ProfileEngine {
             }
         }
 
-        let recoveryDir = "\(parent)/.switch-recovery-\(UUID().uuidString)"
+        let temporaryRecoveryDir = "\(parent)/.switch-recovery-\(UUID().uuidString)"
         let recoveryCapture = captureState(
             target: target,
-            dir: recoveryDir,
+            dir: temporaryRecoveryDir,
             requireAuthenticatedSession: false,
             reserveWritableKeychainAccess: true
         ).outcome
@@ -6138,7 +7786,7 @@ final class ProfileEngine {
         guard recoveryCapture.archiveVerified,
               recoveryCapture.verified,
               captureRelaunches == 0 else {
-            try? fm.removeItem(atPath: recoveryDir)
+            try? fm.removeItem(atPath: temporaryRecoveryDir)
             out.errors = recoveryCapture.errors
             if captureRelaunches > 0 {
                 out.errors.append("target relaunched during rollback capture")
@@ -6147,18 +7795,32 @@ final class ProfileEngine {
             log("switch transaction: recovery capture failed; destination was not applied")
             return out
         }
-        // captureState() already ran preflightProfileArchive(strictLiveApplicability:
-        // true) on this recoveryDir after writing its manifest. Re-running it
-        // here repeated a second complete SHA-256 inventory while the target
-        // was already stopped. The sentinel check below still rejects any
-        // relaunch that happened during that validation.
-
+        var recoveryDir = temporaryRecoveryDir
+        var recoveryIsTemporary = true
+        if let checkInDir {
+            if let installError = installCapturedProfileArchive(
+                stagedDir: temporaryRecoveryDir,
+                destinationDir: checkInDir
+            ) {
+                out.errors.append(installError)
+                out.recoveryArchivePath = fm.fileExists(atPath: temporaryRecoveryDir)
+                    ? temporaryRecoveryDir
+                    : nil
+                log("switch transaction: active-profile check-in install failed; destination was not applied")
+                return out
+            }
+            recoveryDir = checkInDir
+            recoveryIsTemporary = false
+            out.checkedInProfile = recoveryCapture
+            log("switch transaction: recovery capture installed as active-profile check-in")
+        }
+        // captureState already created, stabilized and semantically validated
+        // the recovery manifest. Do not hash the same internal archive again.
         // The rollback capture is only trustworthy while the target has stayed
-        // dead continuously.  Do not baseline away a relaunch observed while
-        // the recovery archive was being preflighted.
+        // dead continuously. Do not baseline away a relaunch observed here.
         let preDestinationRelaunches = transactionTargetSentinel.killCount()
         guard preDestinationRelaunches == 0 else {
-            try? fm.removeItem(atPath: recoveryDir)
+            if recoveryIsTemporary { try? fm.removeItem(atPath: recoveryDir) }
             out.errors.append("target relaunched after rollback capture; destination was not applied")
             log("switch transaction: target relaunched during recovery preflight; destination was not applied")
             return out
@@ -6170,11 +7832,11 @@ final class ProfileEngine {
             dir: dir,
             requireAuthenticatedSession: true,
             strictLiveApplicability: true,
-            manifestPreflightAlreadyPassed: true,
             preMutationFreshnessCheck: {
                 transactionTargetSentinel.killCount() == destinationKillBaseline
             }
         )
+        out.checkedInProfile = checkInDir == nil ? nil : recoveryCapture
         let destinationOuterRelaunches = transactionTargetSentinel.killCount() - destinationKillBaseline
         var mutationSawTargetRelaunch = out.targetRelaunches > 0
             || destinationOuterRelaunches > 0
@@ -6190,11 +7852,13 @@ final class ProfileEngine {
             let destinationFinalRelaunches = destinationFinalKills - destinationKillBaseline
             if destinationFinalRelaunches == 0 {
                 clearPasteboard()
-                do {
-                    try fm.removeItem(atPath: recoveryDir)
-                } catch {
-                    out.recoveryArchivePath = recoveryDir
-                    log("switch transaction: destination succeeded; recovery cleanup deferred at \(recoveryDir): \(error.localizedDescription)")
+                if recoveryIsTemporary {
+                    do {
+                        try fm.removeItem(atPath: recoveryDir)
+                    } catch {
+                        out.recoveryArchivePath = recoveryDir
+                        log("switch transaction: destination succeeded; recovery cleanup deferred at \(recoveryDir): \(error.localizedDescription)")
+                    }
                 }
                 return out
             }
@@ -6221,7 +7885,7 @@ final class ProfileEngine {
                     out.errors.append("target relaunched during destination transaction")
                 }
             }
-            try? fm.removeItem(atPath: recoveryDir)
+            if recoveryIsTemporary { try? fm.removeItem(atPath: recoveryDir) }
             return out
         }
 
@@ -6254,11 +7918,13 @@ final class ProfileEngine {
             && !mutationSawTargetRelaunch
 
         if out.rollbackSucceeded {
-            do {
-                try fm.removeItem(atPath: recoveryDir)
-            } catch {
-                out.recoveryArchivePath = recoveryDir
-                log("switch transaction: rollback succeeded; recovery cleanup deferred at \(recoveryDir): \(error.localizedDescription)")
+            if recoveryIsTemporary {
+                do {
+                    try fm.removeItem(atPath: recoveryDir)
+                } catch {
+                    out.recoveryArchivePath = recoveryDir
+                    log("switch transaction: rollback succeeded; recovery cleanup deferred at \(recoveryDir): \(error.localizedDescription)")
+                }
             }
             log("switch transaction: destination failed; original live state restored exactly")
         } else {

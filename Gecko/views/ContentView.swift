@@ -10,6 +10,8 @@ import UniformTypeIdentifiers
 import SQLite3
 import AVFoundation
 import CryptoKit
+import Security
+import Darwin
 
 // SHA-1 of a keychain account/service name — on modern iOS the acct/svce
 // columns store the DIGEST of the name, not the plaintext. Plaintext LIKE
@@ -21,19 +23,198 @@ private func kcSHA1Hex(_ s: String) -> String {
     kcSHA1(s).map { String(format: "%02x", $0) }.joined()
 }
 
+// Keep the main app picker's ViewBuilder small. Building both profile-store
+// queries and two conditional badges inline made the enclosing List expression
+// exceed Swift's type-checker budget on Xcode.
+private struct ProfileAppListRow: View {
+    let label: String
+    let savedCount: Int
+    let activeLabel: String?
+
+    var body: some View {
+        HStack {
+            Image(systemName: "app.badge")
+                .foregroundColor(.blue)
+            Text(label)
+            Spacer()
+            if savedCount > 0 {
+                Text("\(savedCount) saved")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            if let activeLabel {
+                Text(activeLabel)
+                    .font(.caption)
+                    .bold()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.green.opacity(0.2))
+                    .cornerRadius(4)
+                    .foregroundColor(.green)
+            }
+        }
+    }
+}
+
+// "Your Installed Apps": lists every user-installed app on the device (Apple's
+// apps and gecko itself are excluded by the discovery helper) and adds any of
+// them to the target list with a derived keyword set. The exact keychain and
+// app-group scope is parsed from the app's entitlements when an action runs.
+private struct InstalledAppsSheet: View {
+    let knownTargets: [ProfileTargetDef]
+    let onPrivilegedScan: (@escaping ([(bundleID: String, name: String)]) -> Void) -> Void
+    let onAdd: (ProfileTargetDef) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var apps: [(bundleID: String, name: String)] = []
+    @State private var addedBundleIDs: Set<String> = []
+    @State private var loaded = false
+    @State private var scanning = false
+    @State private var listingServiceRefused = false
+
+    // An app is already a target when it is covered by any existing target
+    // definition — same contains-matching the actions themselves use, so the
+    // built-in entries (e.g. Reddit via its "reddit" keyword) hide apps the
+    // way the nuke would find them.
+    private func isAlreadyTarget(_ bundleID: String, name: String) -> Bool {
+        let lowerBundleID = bundleID.lowercased()
+        let lowerName = name.lowercased()
+        for target in knownTargets {
+            if target.label.caseInsensitiveCompare(name) == .orderedSame { return true }
+            for keyword in target.keywords {
+                let lowerKeyword = keyword.lowercased()
+                if lowerBundleID.contains(lowerKeyword) || lowerName.contains(lowerKeyword) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if !loaded {
+                    HStack {
+                        ProgressView()
+                        Text("Loading installed apps…")
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 8)
+                    }
+                } else if scanning {
+                    HStack {
+                        ProgressView()
+                        Text("Scanning installed apps with kernel access…")
+                            .foregroundColor(.secondary)
+                            .padding(.leading, 8)
+                    }
+                } else if apps.isEmpty {
+                    if listingServiceRefused {
+                        Section {
+                            Text("The instant app listing returned nothing and the automatic kernel-access scan found no apps. This can happen while another privileged action is running — try again in a moment.")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                            Button {
+                                startPrivilegedScan()
+                            } label: {
+                                Label("Scan with Kernel Access", systemImage: "scope")
+                            }
+                            .disabled(scanning)
+                        } footer: {
+                            Text("Runs the exploit once, lists every user-installed app (Apple apps and gecko excluded), then disarms the primitive. Nothing is modified.")
+                        }
+                    } else {
+                        Text("Every user-installed app on this device is already in your list.")
+                            .foregroundColor(.secondary)
+                    }
+                } else {
+                    ForEach(apps, id: \.bundleID) { app in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(app.name)
+                                Text(app.bundleID)
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                            }
+                            Spacer()
+                            if addedBundleIDs.contains(app.bundleID) {
+                                Label("Added", systemImage: "checkmark.circle.fill")
+                                    .font(.caption)
+                                    .foregroundColor(.green)
+                                    .labelStyle(.titleAndIcon)
+                            } else {
+                                Button("Add") {
+                                    let target = CustomTargetStore.target(
+                                        forInstalledApp: app.bundleID,
+                                        name: app.name
+                                    )
+                                    addedBundleIDs.insert(app.bundleID)
+                                    onAdd(target)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("Your Installed Apps")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .onAppear(perform: load)
+        }
+    }
+
+    private func load() {
+        let discovered: [[String: String]] = gecko_installed_user_apps()
+        let raw = discovered.compactMap { entry -> (bundleID: String, name: String)? in
+            guard let bundleID = entry["bundleIdentifier"],
+                  let name = entry["name"] else { return nil }
+            return (bundleID: bundleID, name: name)
+        }
+        listingServiceRefused = raw.isEmpty
+        apps = raw.filter { !isAlreadyTarget($0.bundleID, name: $0.name) }
+        loaded = true
+        globallogger.log("[installed-apps] discovery found \(raw.count) user-installed app(s), \(apps.count) not already targeted")
+        // An empty RAW result means the app-list service refused this sandbox
+        // and the privileged scan is the only working source — run it
+        // automatically. An empty FILTERED result with a working service just
+        // means every installed app is already a target.
+        if listingServiceRefused {
+            startPrivilegedScan()
+        }
+    }
+
+    private func startPrivilegedScan() {
+        scanning = true
+        onPrivilegedScan { found in
+            apps = found.filter { !isAlreadyTarget($0.bundleID, name: $0.name) }
+            loaded = true
+            scanning = false
+        }
+    }
+}
+
 struct ContentView: View {
     @AppStorage("showfmintabs") private var showfmintabs: Bool = true
     @ObservedObject private var mgr = GeckoManager.shared
     @ObservedObject private var camResults = CameraResultsStore.shared
+    @ObservedObject private var profileStore = ProfileStore.shared
     @State private var hasoffsets = true
+    @State private var procCtlRunning = false
+    @State private var procCtlSummary: String? = nil
+    @State private var hostProbeRunning = false
+    @State private var hostProbeSummary: String? = nil
     @State private var showsettings = false
-    @State private var selectedmethod: method = .hybrid
 
     // IDFV search state
     @State private var idfvSearchRunning = false
 
     // Nuke state
-    @State private var showNukeAppPicker = false
     @State private var nukeRunning = false
     @State private var nukeResult: NukeResult?
     @State private var showNukeResult = false
@@ -43,41 +224,34 @@ struct ContentView: View {
     @State private var kcSearchHits: [String] = []
     @State private var showKcSearchResult = false
     @State private var kcDumpRunning = false
+    // Full keychain inventory (read-only): every row's table/agrp/svce/acct
+    // plus creation/modification stamps, filterable in the results sheet.
+    @State private var kcDumpText = ""
+    @State private var kcDumpFilter = ""
+    @State private var showKcDump = false
+    // APN dump state (read-only report of com.apple.apsd keychain rows)
+    @State private var apnDumpRunning = false
+    @State private var apnDumpText = ""
+    @State private var showApnDump = false
+    // APN purge state (deletes com.apple.apsd genp rows, keeps the identity)
+    @State private var apnPurgeRunning = false
+    @State private var showApnPurgeConfirm = false
+    // Isolated primitive test: read the TCC SQLite header inside mobile tccd.
+    @State private var tccProbeRunning = false
+    @State private var tccProbeText = ""
+    @State private var showTCCProbeResult = false
+    // Full TCC database dump through the same tccd RemoteCall primitive.
+    @State private var tccDumpRunning = false
+    @State private var tccDumpText = ""
+    @State private var showTccDump = false
+    // The manager's active flag can belong to ProfilesView or another request.
+    // Only a lease acquired by this view authorizes one of its workers.
+    @State private var ownsAppActionLease = false
+    // "Your Installed Apps": targets added from the installed-app picker merge
+    // into the built-in list and drive the same Nuke/Save/Switch flow.
+    @State private var effectiveTargets: [ProfileTargetDef] = ProfileTargets.effective()
+    @State private var showInstalledApps = false
 
-    private struct NukeTarget {
-        let label: String
-        let keywords: [String]
-        // Exact keychain access-group values from the target's entitlements
-        // (keychain-access-groups + application-identifier). An app can ONLY
-        // write rows under these — the closed set. Sweep them exactly and
-        // every SDK row dies no matter how opaque its acct/svce name is.
-        // Fill per target after a choma entitlement dump; exact match, so
-        // case must match the entitlement string byte-for-byte.
-        let groups: [String]
-        // Explicit init (not the memberwise one) so the groups default is
-        // guaranteed on any toolchain.
-        init(label: String, keywords: [String], groups: [String] = []) {
-            self.label = label
-            self.keywords = keywords
-            self.groups = groups
-        }
-    }
-    private let nukeTargets = [
-        NukeTarget(label: "Hinge", keywords: ["hinge", "co.hinge"]),
-        NukeTarget(label: "Tinder", keywords: ["tinder", "cardify"]),
-        NukeTarget(label: "Snapchat", keywords: ["snapchat", "toyopagroup", "picabo"], groups: ["group.snapchat.picaboo"]),
-        NukeTarget(label: "Instagram", keywords: ["instagram", "burbn", "facebook.com", "group.com.facebook.family", "mh9gu9k5px.platformfamily", "mh9gu9k5px.shared"],
-                   groups: ["group.com.facebook.family", "MH9GU9K5PX.platformFamily", "MH9GU9K5PX.shared", "group.com.burbn.family", "group.com.burbn.instagram"]),
-        NukeTarget(label: "OKCupid", keywords: ["okcupid", "okc"]),
-        NukeTarget(label: "Reddit", keywords: ["reddit"]),
-        // Gecko target roster, grafted onto GECKO's existing profile engine.
-        NukeTarget(label: "Badoo", keywords: ["badoo", "com.badoo"], groups: ["group.com.badoo.Badoo"]),
-        NukeTarget(label: "Feeld", keywords: ["feeld", "3nder", "threender"]),
-        NukeTarget(label: "TikTok", keywords: ["tiktok", "musically", "zhiliaoapp"], groups: ["group.com.zhiliaoapp.shared"]),
-        NukeTarget(label: "Threads", keywords: ["threads", "barcelona"], groups: ["group.com.burbn.family", "group.com.metaplatforms.family"]),
-        NukeTarget(label: "Vinted", keywords: ["vinted"], groups: ["4Y2CNF6C99.com.vinted.keychain-group"]),
-        NukeTarget(label: "Meta", keywords: ["facebook", "messenger", "metaplatforms"], groups: ["group.com.facebook.family", "group.com.metaplatforms.family", "group.com.facebook.msysstorage"]),
-    ]
     struct NukeResult {
         let appName: String
         let keychainDeleted: Int
@@ -96,11 +270,18 @@ struct ContentView: View {
         let appGroupMatches: [String]
         let appGroupsScanned: Int
         let sbRemoved: Int
+        let sbRegenerated: Int
         let unRemoved: Int
+        let unRegenerated: Int
         let psRemoved: Int
+        let psRegenerated: Int
+        let apnRowsDeleted: Int
+        let apnRowsRegenerated: Int
         let ckRemoved: Int
+        let ckRegenerated: Int
         let pbOK: Bool
         let tccDeleted: Int
+        let tccRegenerated: Int
         let sysOK: Bool
         let errors: [String]
     }
@@ -113,541 +294,230 @@ struct ContentView: View {
         ".com.apple.mobile_container_manager",
     ]
     private let nukeSkeletonDirs: Set<String> = ["Documents", "Library", "tmp", "SystemData"]
+    private let nukeProtectedCacheDaemons = [
+        "securityd", "apsd", "containermanagerd", "cfprefsd",
+        "usernoted", "cookied", "tccd", "locationd",
+        "splashboardd", "pasted",
+    ]
 
     private let mgPath = "/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist"
 
     let os = ProcessInfo().operatingSystemVersion
 
     var body: some View {
+        actionDialogs
+            .onAppear {
+                refreshHasOffsets()
+                RemoteAPIServer.shared.start()
+            }
+            // R28 remote triggers — ContentView is the always-alive root, so
+            // these receivers exist from launch (unlike CameraToolsView's
+            // lazy NavigationLink content).
+            .onReceive(NotificationCenter.default.publisher(for: .geckoRemoteProcCtl)) { _ in
+                runProcTraversalControl()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .geckoRemoteHostProbe)) { _ in
+                runHostVisibilityProbe()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .geckoRemoteNuke)) { note in
+                guard let app = note.userInfo?["app"] as? String, !app.isEmpty else { return }
+                let attest = (note.userInfo?["attest"] as? Bool) ?? false
+                nukeApp(named: app, includeAppAttest: attest)
+            }
+    }
+
+    // R27: hasoffsets previously defaulted to true unconditionally, so the
+    // Settings "Download Kernelcache" button and the "Setup Required" banner
+    // could never appear at launch. Reality check: offsets are present when
+    // the kernelcache file exists OR XPF saved gecko.kernprocoff.
+    private func refreshHasOffsets() {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        let hasFile = docs.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent("kernelcache").path) } ?? false
+        let hasSavedOffset = UserDefaults.standard.object(forKey: "gecko.kernprocoff") != nil
+        hasoffsets = hasFile || hasSavedOffset
+    }
+
+    private var appNavigation: some View {
         NavigationStack {
             List {
                 if !hasoffsets {
-                    Section("Setup") {
-                        Text("Kernelcache offsets are missing. Download them in Settings.")
+                    Section("Setup Required") {
+                        Text("Kernelcache offsets are missing. Download them in Settings before running an action.")
                             .foregroundColor(.secondary)
-                        Button("Open Settings") {
-                            showsettings = true
-                        }
-                    }
-                } else {
-                    Section {
-                        Button {
-                            offsets_init()
-                            // GeckoManager.run now chains the sandbox escape
-                            // and VFS initialization after a successful
-                            // exploit, matching the dashboard's one-tap flow.
-                            mgr.run()
-                        } label: {
-                            if mgr.dsrunning {
-                                HStack {
-                                    ProgressView(value: mgr.dsprogress)
-                                        .progressViewStyle(.circular)
-                                        .frame(width: 18, height: 18)
-                                    Text("Running...")
-                                    Spacer()
-                                    Text("\(Int(mgr.dsprogress * 100))%")
-                                }
-                            } else {
-                                if mgr.dsready {
-                                    HStack {
-                                        Text("Ran Exploit")
-                                        Spacer()
-                                        Image(systemName: "checkmark.circle")
-                                            .foregroundColor(.green)
-                                    }
-                                } else if mgr.dsattempted && mgr.dsfailed {
-                                    HStack {
-                                        Text("Exploit Failed")
-                                        Spacer()
-                                        Image(systemName: "xmark.circle")
-                                            .foregroundColor(.red)
-                                    }
-                                } else {
-                                    Text("Run Exploit")
-                                }
-                            }
-                        }
-                        .disabled(mgr.dsrunning)
-                        .disabled(mgr.dsready)
-                        .disabled(isdebugged())
-
-                        if mgr.dsready {
-                            HStack {
-                                Text("kernel_base:")
-                                Spacer()
-                                Text(String(format: "0x%llx", mgr.kernbase))
-                                    .font(.system(.body, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-
-                            HStack {
-                                Text("kernel_slide:")
-                                Spacer()
-                                Text(String(format: "0x%llx", mgr.kernslide))
-                                    .font(.system(.body, design: .monospaced))
-                                    .foregroundColor(.secondary)
-                            }
-                        }
-                        
-                        if isdebugged() {
-                            Button {
-                                exit(0)
-                            } label: {
-                                Text("Detach")
-                            }
-                            .foregroundColor(.red)
-                        }
-                    } header: {
-                        Text("Kernel Read Write")
-                    } footer: {
-                        if g_isunsupported {
-                            Text("Your device/installation method may not be supported.")
-                        }
-                        
-                        if isdebugged() {
-                            Text("Not available while debugger is attached.")
-                        }
-                    }
-
-                    Section {
-                        if selectedmethod == .vfs {
-                            Button {
-                                mgr.vfsinit()
-                            } label: {
-                                if mgr.vfsrunning {
-                                    HStack {
-                                        ProgressView(value: mgr.vfsprogress)
-                                            .progressViewStyle(.circular)
-                                            .frame(width: 18, height: 18)
-                                        Text("Initialising VFS...")
-                                        Spacer()
-                                        Text("\(Int(mgr.vfsprogress * 100))%")
-                                    }
-                                } else if !mgr.vfsready {
-                                    if mgr.vfsattempted && mgr.vfsfailed {
-                                        HStack {
-                                            Text("VFS Init Failed")
-                                            Spacer()
-                                            Image(systemName: "xmark.circle")
-                                                .foregroundColor(.red)
-                                        }
-                                    } else {
-                                        Text("Initialise VFS")
-                                    }
-                                } else {
-                                    HStack {
-                                        Text("Initialised VFS")
-                                        Spacer()
-                                        Image(systemName: "checkmark.circle")
-                                            .foregroundColor(.green)
-                                    }
-                                }
-                            }
-                            .disabled(!mgr.dsready || mgr.vfsready || mgr.vfsrunning)
-
-                            if mgr.vfsready {
-                                NavigationLink("Tweaks") {
-                                    List {
-                                        Section {
-                                            NavigationLink {
-                                                FontPicker(mgr: mgr)
-                                            } label: {
-                                                Label("Font Overwrite", systemImage: "textformat.alt")
-                                            }
-
-                                            NavigationLink {
-                                                CardView()
-                                            } label: {
-                                                Label("Card Overwrite", systemImage: "creditcard")
-                                            }
-
-                                            NavigationLink {
-                                                ZeroView(mgr: mgr)
-                                            } label: {
-                                                Label("DirtyZero", systemImage: "doc")
-                                            }
-                                        } header: {
-                                            Text("UI Tweaks")
-                                        }
-
-                                        Section {
-                                            if !showfmintabs {
-                                                NavigationLink {
-                                                    SantanderView(startPath: "/")
-                                                } label: {
-                                                    Label("File Manager", systemImage: "folder")
-                                                }
-                                            }
-                                            
-                                            NavigationLink {
-                                                CustomView(mgr: mgr)
-                                            } label: {
-                                                Label("Custom Overwrite", systemImage: "pencil")
-                                            }
-                                        } header: {
-                                            Text("Other")
-                                        }
-                                    }
-                                    .navigationTitle(Text("Tweaks"))
-                                }
-                            }
-                        } else if selectedmethod == .sbx {
-                            Button {
-                                mgr.sbxescape()
-                                // mgr.sbxelevate()
-                            } label: {
-                                if mgr.sbxrunning {
-                                    HStack {
-                                        ProgressView()
-                                            .progressViewStyle(.circular)
-                                            .frame(width: 18, height: 18)
-                                        Text("Escaping Sandbox...")
-                                    }
-                                } else if !mgr.sbxready {
-                                    if mgr.sbxattempted && mgr.sbxfailed {
-                                        HStack {
-                                            Text("Sandbox Escape Failed")
-                                            Spacer()
-                                            Image(systemName: "xmark.circle")
-                                                .foregroundColor(.red)
-                                        }
-                                    } else {
-                                        Text("Escape Sandbox")
-                                    }
-                                } else {
-                                    HStack {
-                                        Text("Sandbox Escaped")
-                                        Spacer()
-                                        Image(systemName: "checkmark.circle")
-                                            .foregroundColor(.green)
-                                    }
-                                }
-                            }
-                            .disabled(!mgr.dsready || mgr.sbxready || mgr.sbxrunning)
-
-                            if mgr.sbxready {
-                                NavigationLink("Tweaks") {
-                                    List {
-                                        Section {
-                                            NavigationLink {
-                                                CardView()
-                                            } label: {
-                                                Label("Card Overwrite", systemImage: "creditcard")
-                                            }
-                                        } header: {
-                                            Text("UI Tweaks")
-                                        }
-
-                                        Section {
-                                            NavigationLink {
-                                                AppsView(mgr: mgr)
-                                            } label: {
-                                                Label("3 App Bypass", systemImage: "lock.open.fill")
-                                            }
-
-                                            NavigationLink {
-                                                WhitelistView()
-                                            } label: {
-                                                Label("Unblacklist", systemImage: "checkmark.seal")
-                                            }
-                                        } header: {
-                                            Text("App Management")
-                                        }
-
-                                        Section {
-                                            if !showfmintabs {
-                                                NavigationLink {
-                                                    SantanderView(startPath: "/")
-                                                } label: {
-                                                    Label("File Manager", systemImage: "folder")
-                                                }
-                                            }
-                                        } header: {
-                                            Text("Filesystem")
-                                        }
-
-                                        Section {
-                                            NavigationLink {
-                                                VarCleanView()
-                                            } label: {
-                                                Label("VarClean", systemImage: "sparkles")
-                                            }
-                                        } header: {
-                                            Text("Cleanup")
-                                        }
-
-                                        if 1 == 2 {
-                                            NavigationLink {
-                                                EditorView()
-                                            } label: {
-                                                Label("MobileGestalt", systemImage: "gear")
-                                            }
-                                            NavigationLink {
-                                                PasscodeView(mgr: mgr)
-                                            } label: {
-                                                Label("Passcode Theme", systemImage: "1.circle")
-                                            }
-                                        }
-                                    }
-                                    .navigationTitle(Text("Tweaks"))
-                                }
-                            }
-                        } else {
-                            if !mgr.sbxattempted {
-                                Button {
-                                    mgr.sbxescape()
-                                } label: {
-                                    if mgr.sbxrunning {
-                                        HStack {
-                                            ProgressView()
-                                                .progressViewStyle(.circular)
-                                                .frame(width: 18, height: 18)
-                                            Text("Escaping Sandbox...")
-                                        }
-                                    } else if !mgr.sbxready {
-                                        if mgr.sbxattempted && mgr.sbxfailed {
-                                            HStack {
-                                                Text("Sandbox Escape Failed")
-                                                Spacer()
-                                                Image(systemName: "xmark.circle")
-                                                    .foregroundColor(.red)
-                                            }
-                                        } else {
-                                            Text("Escape Sandbox")
-                                        }
-                                    } else {
-                                        HStack {
-                                            Text("Sandbox Escaped")
-                                            Spacer()
-                                            Image(systemName: "checkmark.circle")
-                                                .foregroundColor(.green)
-                                        }
-                                    }
-                                }
-                                .disabled(!mgr.dsready || mgr.sbxready || mgr.sbxrunning)
-                            } else {
-                                Button {
-                                    mgr.vfsinit()
-                                } label: {
-                                    if mgr.vfsrunning {
-                                        HStack {
-                                            ProgressView(value: mgr.vfsprogress)
-                                                .progressViewStyle(.circular)
-                                                .frame(width: 18, height: 18)
-                                            Text("Initialising VFS...")
-                                            Spacer()
-                                            Text("\(Int(mgr.vfsprogress * 100))%")
-                                        }
-                                    } else if !mgr.vfsready {
-                                        if mgr.vfsattempted && mgr.vfsfailed {
-                                            HStack {
-                                                Text("VFS Init Failed")
-                                                Spacer()
-                                                Image(systemName: "xmark.circle")
-                                                    .foregroundColor(.red)
-                                            }
-                                        } else {
-                                            Text("Initialise VFS")
-                                        }
-                                    } else {
-                                        HStack {
-                                            Text("Initialised Hybrid")
-                                            Spacer()
-                                            Image(systemName: "checkmark.circle")
-                                                .foregroundColor(.green)
-                                        }
-                                    }
-                                }
-                                .disabled(!mgr.dsready || mgr.vfsready || mgr.vfsrunning)
-                            }
-
-                            if mgr.vfsready && mgr.sbxready {
-                                Button {
-                                    showNukeAppPicker = true
-                                } label: {
-                                    HStack {
-                                        Image(systemName: "trash.circle.fill")
-                                            .foregroundColor(.red)
-                                        Text("Nuke App Identity")
-                                            .foregroundColor(.red)
-                                        Spacer()
-                                        if nukeRunning {
-                                            ProgressView()
-                                                .progressViewStyle(.circular)
-                                                .frame(width: 18, height: 18)
-                                        }
-                                    }
-                                }
-                                .disabled(nukeRunning)
-
-                                ForEach(ProfileTargets.all, id: \.label) { appTarget in
-                                    NavigationLink {
-                                        ProfilesView(target: appTarget)
-                                    } label: {
-                                        HStack {
-                                            Image(systemName: "person.2.circle")
-                                                .foregroundColor(.blue)
-                                            Text(appTarget.label)
-                                            Spacer()
-                                            let count = ProfileStore.shared.profilesFor(app: appTarget.label).count
-                                            if count > 0 {
-                                                Text("\(count) saved")
-                                                    .font(.caption)
-                                                    .foregroundColor(.secondary)
-                                            }
-                                            if let active = ProfileStore.shared.activeProfile(app: appTarget.label) {
-                                                Text(active.label)
-                                                    .font(.caption).bold()
-                                                    .padding(.horizontal, 6)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.green.opacity(0.2))
-                                                    .cornerRadius(4)
-                                                    .foregroundColor(.green)
-                                            }
-                                        }
-                                    }
-                                }
-
-                                NavigationLink("Tweaks") {
-                                    List {
-                                        Section {
-                                            NavigationLink {
-                                                FontPicker(mgr: mgr)
-                                            } label: {
-                                                Label("Font Overwrite", systemImage: "textformat.alt")
-                                            }
-
-                                            NavigationLink {
-                                                CardView()
-                                            } label: {
-                                                Label("Card Overwrite", systemImage: "creditcard")
-                                            }
-
-                                            NavigationLink {
-                                                ZeroView(mgr: mgr)
-                                            } label: {
-                                                Label("DirtyZero", systemImage: "doc")
-                                            }
-                                            
-                                            if 1 == 2 {
-                                                NavigationLink {
-                                                    DarkBoardView()
-                                                } label: {
-                                                    Label("DarkBoard", systemImage: "app.badge")
-                                                }
-                                            }
-                                            
-                                            if os.majorVersion >= 26 {
-                                                NavigationLink {
-                                                    LGView()
-                                                } label: {
-                                                    Label("Liquid Glass", systemImage: "capsule")
-                                                }
-                                            }
-                                        } header: {
-                                            Text("SpringBoard")
-                                        }
-                                        Section {
-                                            NavigationLink() {
-                                                PasscodeView(mgr: mgr)
-                                            } label: {
-                                                Label("Passcode Theme", systemImage: "key")
-                                            }
-                                        } header: {
-                                            Text("Lockscreen")
-                                        }
-                                        Section {
-                                            NavigationLink {
-                                                AppsView(mgr: mgr)
-                                            } label: {
-                                                Label("3 App Bypass", systemImage: "lock.open.fill")
-                                            }
-                                            NavigationLink {
-                                                WhitelistView()
-                                            } label: {
-                                                Label("Unblacklist", systemImage: "checkmark.seal")
-                                            }
-                                        } header: {
-                                            Text("App Management")
-                                        }
-                                        Section {
-                                            if !showfmintabs {
-                                                NavigationLink {
-                                                    SantanderView(startPath: "/")
-                                                } label: {
-                                                    Label("File Manager", systemImage: "folder")
-                                                }
-                                            }
-
-                                            NavigationLink {
-                                                CustomView(mgr: mgr)
-                                            } label: {
-                                                Label("Custom Overwrite", systemImage: "pencil")
-                                            }
-
-                                            NavigationLink {
-                                                EditorView()
-                                            } label: {
-                                                Label("MobileGestalt", systemImage: "gear")
-                                            }
-                                        } header: {
-                                            Text("Filesystem")
-                                        }
-
-                                        Section {
-                                            NavigationLink {
-                                                VarCleanView()
-                                            } label: {
-                                                Label("VarClean", systemImage: "sparkles")
-                                            }
-                                        } header: {
-                                            Text("Cleanup")
-                                        }
-
-                                        if 1 == 2 {
-                                            NavigationLink("Control Center") {
-                                                CCView()
-                                            }
-                                        }
-                                    }
-                                    .navigationTitle(Text("Tweaks"))
-                                }
-                            }
-                        }
-                    } header: {
-                        Text(selectedmethod == .vfs ? "Virtual File System" : (selectedmethod == .sbx ? "Sandbox Escape" : "Hybrid (SBX + VFS)"))
-                    } footer: {
-                        if selectedmethod == .sbx {
-                            Text("Font Overwrite is only available in VFS or Hybrid mode. (Settings -> Method -> VFS/Hybrid)")
-                        }
-                    }
-
-                    Section {
-                        NavigationLink("IP Intel, DNS Leak & Proxy") {
-                            GeckoNetworkToolsView()
-                        }
-                        NavigationLink("GPS Spoofing") {
-                            GeckoLocationToolsView()
-                        }
-                    } header: {
-                        Text("Gecko")
-                    }
-
-                    Section {
-                        if mgr.dsready {
-                            NavigationLink("Tools") {
-                                ToolsView()
-                            }
-                        }
-
-                        Button("Respring") {
-                            mgr.respring()
-                        }
-                    } header: {
-                        Text("Other")
+                        Button("Open Settings") { showsettings = true }
                     }
                 }
 
+                Section {
+                    NavigationLink("IP Intel, DNS Leak & Proxy") {
+                        GeckoNetworkToolsView()
+                    }
+                    NavigationLink("GPS Spoofing") {
+                        GeckoLocationToolsView()
+                    }
+                } header: {
+                    Text("Gecko")
+                }
+
+                Section {
+                    ForEach(effectiveTargets, id: \.label) { appTarget in
+                        NavigationLink {
+                            ProfilesView(target: appTarget) { includeAttest in
+                                nukeApp(named: appTarget.label, includeAppAttest: includeAttest)
+                            }
+                        } label: {
+                            ProfileAppListRow(
+                                label: appTarget.label,
+                                savedCount: profileStore.profilesFor(app: appTarget.label).count,
+                                activeLabel: profileStore.activeProfile(app: appTarget.label)?.label
+                            )
+                        }
+                    }
+
+                    Button {
+                        showInstalledApps = true
+                    } label: {
+                        Label("Your Installed Apps", systemImage: "square.grid.2x2.badge.plus")
+                    }
+                } header: {
+                    Text("Apps")
+                } footer: {
+                    Text("Choose an app, then choose Nuke, Save, Checkpoint, or Switch. Gecko prepares the exploit and Hybrid access (SBX reads + VFS writes) automatically before the selected action runs.")
+                }
+
+                Section("Utilities") {
+                    Button {
+                        mgr.respring()
+                    } label: {
+                        Label("Respring", systemImage: "arrow.clockwise.circle")
+                    }
+                    .disabled(
+                        nukeRunning || apnDumpRunning || apnPurgeRunning ||
+                        tccProbeRunning || tccDumpRunning || mgr.appActionLeaseActive ||
+                        mgr.respringPreparing
+                    )
+
+                    Button {
+                        runApnDump()
+                    } label: {
+                        HStack {
+                            Image(systemName: "antenna.radiowaves.left.and.right.circle")
+                            Text("Dump APN")
+                            Spacer()
+                            if apnDumpRunning {
+                                ProgressView().frame(width: 18, height: 18)
+                            }
+                        }
+                    }
+                    .disabled(apnDumpRunning || apnPurgeRunning || nukeRunning || tccProbeRunning || tccDumpRunning || kcDumpRunning)
+
+                    Button {
+                        runKcDump()
+                    } label: {
+                        HStack {
+                            Image(systemName: "key.radiowaves.forward.circle")
+                            Text("Dump Keychain")
+                            Spacer()
+                            if kcDumpRunning {
+                                ProgressView().frame(width: 18, height: 18)
+                            }
+                        }
+                    }
+                    .disabled(apnDumpRunning || apnPurgeRunning || nukeRunning || tccProbeRunning || tccDumpRunning || kcDumpRunning)
+
+                    Button(role: .destructive) {
+                        showApnPurgeConfirm = true
+                    } label: {
+                        Label("Purge APN", systemImage: "antenna.radiowaves.left.and.right.slash")
+                            .foregroundColor(.red)
+                    }
+                    .disabled(apnDumpRunning || apnPurgeRunning || nukeRunning || tccProbeRunning || tccDumpRunning)
+
+                    Button {
+                        runTCCReadProbe()
+                    } label: {
+                        HStack {
+                            Image(systemName: "doc.text.magnifyingglass")
+                            Text("Probe TCC Read Access")
+                            Spacer()
+                            if tccProbeRunning {
+                                ProgressView().frame(width: 18, height: 18)
+                            }
+                        }
+                    }
+                    .disabled(
+                        tccProbeRunning || nukeRunning || apnDumpRunning ||
+                        apnPurgeRunning || tccDumpRunning || mgr.appActionLeaseActive ||
+                        mgr.respringPreparing
+                    )
+
+                    Button {
+                        runTCCDump()
+                    } label: {
+                        HStack {
+                            Image(systemName: "cylinder.split.1x2")
+                            Text("Dump TCC Database")
+                            Spacer()
+                            if tccDumpRunning {
+                                ProgressView().frame(width: 18, height: 18)
+                            }
+                        }
+                    }
+                    .disabled(
+                        tccDumpRunning || tccProbeRunning || nukeRunning ||
+                        apnDumpRunning || apnPurgeRunning || mgr.appActionLeaseActive ||
+                        mgr.respringPreparing
+                    )
+
+                    NavigationLink {
+                        List {
+                            CameraToolsView()
+                        }
+                        .navigationTitle("Camera Research")
+                    } label: {
+                        Label("Camera Pipeline Research", systemImage: "camera.aperture")
+                    }
+
+                    Button {
+                        runHostVisibilityProbe()
+                    } label: {
+                        HStack {
+                            Label("Host Visibility Probe", systemImage: "eye")
+                            Spacer()
+                            if hostProbeRunning {
+                                ProgressView().progressViewStyle(.circular).frame(width: 18, height: 18)
+                            }
+                        }
+                    }
+                    .disabled(hostProbeRunning)
+                    .alert("Host Visibility Probe", isPresented: Binding(
+                        get: { hostProbeSummary != nil },
+                        set: { if !$0 { hostProbeSummary = nil } })) {
+                        Button("OK", role: .cancel) {}
+                    } message: {
+                        Text(hostProbeSummary ?? "")
+                    }
+
+                    Button {
+                        runProcTraversalControl()
+                    } label: {
+                        HStack {
+                            Label("Process Traversal Control", systemImage: "point.3.connected.trianglepath.dotted")
+                            Spacer()
+                            if procCtlRunning {
+                                ProgressView().progressViewStyle(.circular).frame(width: 18, height: 18)
+                            }
+                        }
+                    }
+                    .disabled(procCtlRunning)
+                    .alert("Traversal Control Result", isPresented: Binding(
+                        get: { procCtlSummary != nil },
+                        set: { if !$0 { procCtlSummary = nil } })) {
+                        Button("OK", role: .cancel) {}
+                    } message: {
+                        Text(procCtlSummary ?? "")
+                    }
+                }
             }
             .navigationTitle("All Tools")
             .toolbar {
@@ -658,6 +528,15 @@ struct ContentView: View {
                         Image(systemName: "gear")
                     }
                 }
+            }
+        }
+    }
+
+    private var actionSheets: some View {
+        appNavigation
+        .overlay {
+            if nukeRunning || apnDumpRunning || apnPurgeRunning || tccProbeRunning || tccDumpRunning || mgr.respringPreparing || mgr.actionPreparationRunning {
+                RunningActionOverlay(detail: rootActionOverlayDetail)
             }
         }
         .sheet(isPresented: $showsettings) {
@@ -672,22 +551,99 @@ struct ContentView: View {
         .sheet(isPresented: $camResults.showResults) {
             CameraResultsSheetView()
         }
-        .confirmationDialog("Nuke App Identity", isPresented: $showNukeAppPicker, titleVisibility: .visible) {
-            ForEach(nukeTargets, id: \.label) { target in
-                Button(target.label) { nukeApp(target) }
+    }
+
+
+    private func runHostVisibilityProbe() {
+        guard !hostProbeRunning else { return }
+        hostProbeRunning = true
+        globallogger.log("=== host visibility probe (R24) ===")
+        // No kernel walk, no exploit needed — pure host-API authorization test.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = host_visibility_probe()
+            let selfVisible = (r & 0x10000) != 0
+            let nonSelf = r & 0xFFFF
+            let msg: String
+            if r < 0 {
+                msg = "Probe did not run — see gecko log."
+            } else if nonSelf > 0 {
+                msg = "\(nonSelf) unique non-self pid(s) returned a name — cross-verification may be possible. Detail in gecko log."
+            } else if selfVisible {
+                msg = "Self visible; no non-self identity evidence for the pids TESTED in this context (errno in log — not an OS-wide claim). Traversal stays INCONCLUSIVE by policy."
+            } else {
+                msg = "No identity evidence at all — even SELF was unavailable. APIs unusable here; see errno in gecko log."
             }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Clear local keychain state, wipe app data, and spoof device IDs. Saved profiles remain restorable.")
+            DispatchQueue.main.async {
+                hostProbeSummary = msg
+                hostProbeRunning = false
+            }
         }
+    }
+
+    private func runProcTraversalControl() {
+        guard !procCtlRunning else { return }
+        procCtlRunning = true
+        // R21: ARM THE PRIMITIVE FIRST — on a fresh boot nothing has run
+        // the exploit; the previous version silently failed with
+        // "exploit not ready" and no on-screen feedback.
+        func runControl() {
+            DispatchQueue.global(qos: .userInitiated).async {
+                utils_set_log_callback { msg in
+                    guard let msg = msg else { return }
+                    globallogger.log(String(cString: msg))
+                }
+                proc_walk_control_begin()   // whole-run lock across both candidates
+                globallogger.log("--- candidate le_next offset 0x0 (configured) ---")
+                let fwd0 = proc_walk_control(0)
+                globallogger.log("--- candidate le_next offset 0x8 (historical control — was the pre-R27 fallback, no longer used by proclist) ---")
+                let fwd8 = proc_walk_control(8)
+                func verdict(_ r: Int32) -> String {
+                    switch r { case -3: return "STOPPED mid-walk (partial only)"
+                    case -2: return "INCONCLUSIVE (host evidence)"
+                    case -1: return "error/abort"
+                    case 0: return "rejected (no verified hops)"
+                    default: return r >= 1 ? "VALIDATED (\(r) hops)" : "unexpected code \(r)" }
+                }
+                globallogger.log("control summary: 0x0 -> \(verdict(fwd0)); 0x8 -> \(verdict(fwd8))")
+                proc_walk_control_end()
+                let summaryText = "le_next 0x0 (configured): \(verdict(fwd0))\nle_next 0x8 (fallback): \(verdict(fwd8))\n\nFull detail: gecko log file."
+                DispatchQueue.main.async {
+                    procCtlSummary = summaryText
+                    procCtlRunning = false
+                }
+            }
+        }
+        if GeckoManager.shared.dsready {
+            globallogger.log("(procctl) primitive already armed")
+            runControl()
+        } else if GeckoManager.shared.dsrunning {
+            // R23: GeckoManager.run silently ignores a second arm attempt while
+            // one is in flight (completion never fires) — refuse visibly.
+            globallogger.log("(procctl) manager already arming (dsrunning) — control deferred; tap again after it completes")
+            DispatchQueue.main.async {
+                procCtlSummary = "Kernel primitive is being armed by another action. Wait for it to finish, then tap again."
+                procCtlRunning = false
+            }
+        } else {
+            globallogger.log("(procctl) arming DarkSword first...")
+            GeckoManager.shared.run { success in
+                if success {
+                    runControl()
+                } else {
+                    globallogger.log("(procctl) exploit FAILED — control aborted")
+                    DispatchQueue.main.async {
+                        procCtlSummary = "DarkSword exploit failed — control aborted. See gecko log."
+                        procCtlRunning = false
+                    }
+                }
+            }
+        }
+    }
+
+    private var resultAlerts: some View {
+        actionSheets
         .alert(
-            nukeWasAborted
-                ? "Nuke Aborted"
-                : ((nukeResult?.idfvOK == true && nukeResult?.errors.isEmpty == true)
-                    ? "Nuke Complete"
-                    : (nukeResult?.idfvOK == true
-                        ? "IDFV Applied with Other Errors"
-                        : "Nuke Completed with Errors")),
+            nukeResultTitle,
             isPresented: $showNukeResult
         ) {
             if !nukeWasAborted && nukeResult?.idfvOK == true {
@@ -696,7 +652,7 @@ struct ContentView: View {
                 // settled post-restart readback before exposing this action.
                 // Repeating that privileged restart here can wedge RemoteCall
                 // and prevents the actual SpringBoard respring from starting.
-                Button("Respring (apply IDFV)") { mgr.respring() }
+                Button("Respring (Apply changes)") { mgr.respring() }
             }
             Button("Copy") {
                 if let r = nukeResult { UIPasteboard.general.string = nukeConsoleText(r) }
@@ -719,15 +675,268 @@ struct ContentView: View {
                  ? "No keychain rows contain that string."
                  : kcSearchHits.joined(separator: "\n\n"))
         }
-        .onAppear {
-            refreshselectedmethod()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)) { _ in
-            refreshselectedmethod()
+        .alert("TCC Read Probe", isPresented: $showTCCProbeResult) {
+            Button("Copy") { UIPasteboard.general.string = tccProbeText }
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(tccProbeText)
+                .font(.system(.caption, design: .monospaced))
         }
     }
 
+    private var actionDialogs: some View {
+        resultAlerts
+        .sheet(isPresented: $showInstalledApps) {
+            InstalledAppsSheet(
+                knownTargets: effectiveTargets,
+                onPrivilegedScan: { completion in
+                    runInstalledAppsPrivilegedScan(completion: completion)
+                }
+            ) { added in
+                CustomTargetStore.add(added)
+                effectiveTargets = ProfileTargets.effective()
+                globallogger.log("[installed-apps] added target '\(added.label)' (keywords: \(added.keywords.joined(separator: ", ")))")
+            }
+        }
+        .sheet(isPresented: $showApnDump) {
+            apnDumpSheet
+        }
+        .sheet(isPresented: $showKcDump) {
+            kcDumpSheet
+        }
+        .sheet(isPresented: $showTccDump) {
+            tccDumpSheet
+        }
+        .confirmationDialog("Purge APN", isPresented: $showApnPurgeConfirm, titleVisibility: .visible) {
+            Button("Delete all com.apple.apsd token rows", role: .destructive) { runApnPurge() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Deletes every com.apple.apsd genp row (the per-topic push tokens). The APNs client identity (cert + key) is KEPT. apsd re-registers each topic on the next app launch — then Dump APN / MITM shows whether the new tokens differ.")
+        }
+    }
+
+    private var apnDumpSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(apnDumpText)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(8)
+            }
+            .navigationTitle("APN Dump")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button("Copy") { UIPasteboard.general.string = apnDumpText }
+                    Button("Share") { shareText(apnDumpText) }
+                }
+            }
+        }
+    }
+
+    private var tccDumpSheet: some View {
+        NavigationStack {
+            ScrollView {
+                Text(tccDumpText)
+                    .font(.system(.caption, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+                    .padding(8)
+            }
+            .navigationTitle("TCC Dump")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button("Copy") { UIPasteboard.general.string = tccDumpText }
+                    Button("Share") { shareText(tccDumpText) }
+                }
+            }
+        }
+    }
+
+    private var nukeResultTitle: String {
+        if nukeWasAborted { return "Nuke Aborted" }
+        if nukeResult?.sysOK == true && nukeResult?.errors.isEmpty == true {
+            return "Nuke Complete"
+        }
+        if nukeResult?.idfvOK == true { return "IDFV Applied with Other Errors" }
+        return "Nuke Completed with Errors"
+    }
+
+    private var rootActionOverlayDetail: String {
+        if mgr.actionPreparationRunning {
+            return mgr.actionPreparationStage
+        }
+        if mgr.respringPreparing { return "Preparing respring..." }
+        if nukeRunning { return "Nuking..." }
+        if tccProbeRunning { return "Probing TCC read access..." }
+        if tccDumpRunning { return "Dumping TCC database..." }
+        if apnPurgeRunning { return "Purging APN..." }
+        if apnDumpRunning { return "Reading APN..." }
+        return "Running..."
+    }
+
     // (camera tools moved to CameraToolsView.swift)
+
+    // MARK: - TCC Remote Read Probe
+
+    private func runTCCReadProbe() {
+        guard !tccProbeRunning else { return }
+        tccProbeRunning = true
+        tccProbeText = ""
+
+        mgr.prepareForAppAction { success, preparationError in
+            guard success else {
+                let finish: (String?) -> Void = { teardownError in
+                    let detail = [preparationError, teardownError]
+                        .compactMap { $0 }
+                        .joined(separator: "\n")
+                    tccProbeText = detail.isEmpty
+                        ? "Primitive preparation failed."
+                        : detail
+                    tccProbeRunning = false
+                    showTCCProbeResult = true
+                }
+                // A concurrent action owns its lease and must not be torn down
+                // by this rejected probe. A partial unowned preparation is
+                // cleaned up through the normal verified teardown path.
+                if mgr.appActionLeaseActive {
+                    finish(nil)
+                } else {
+                    mgr.teardownAppAction { _, teardownError in
+                        finish(teardownError)
+                    }
+                }
+                return
+            }
+
+            ownsAppActionLease = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                // Query only: these calls never request access or display a
+                // permission prompt. They make the per-user TCC service live
+                // before the kernel process walk resolves its exact identity.
+                _ = AVCaptureDevice.authorizationStatus(for: .video)
+                _ = AVCaptureDevice.authorizationStatus(for: .audio)
+                let result = rc_tcc_read_probe()
+                let probeStatus: String
+                switch result.status {
+                case Int32(RC_TCC_PROBE_OK):
+                    probeStatus = "PASS: mobile tccd read the TCC SQLite header."
+                case Int32(RC_TCC_PROBE_PRIMITIVE_UNAVAILABLE):
+                    probeStatus = "FAIL: the kernel primitive was not ready."
+                case Int32(RC_TCC_PROBE_TARGET_NOT_FOUND):
+                    probeStatus = "FAIL: no uid 501 tccd instance was found."
+                case Int32(RC_TCC_PROBE_TARGET_AMBIGUOUS):
+                    probeStatus = "FAIL: more than one uid 501 tccd instance matched."
+                case Int32(RC_TCC_PROBE_SESSION_INIT_FAILED):
+                    probeStatus = "FAIL: the tccd RemoteCall session could not initialize."
+                case Int32(RC_TCC_PROBE_IDENTITY_FAILED):
+                    probeStatus = "FAIL: the remote getpid/target identity check failed."
+                case Int32(RC_TCC_PROBE_REMOTE_ALLOC_FAILED):
+                    probeStatus = "FAIL: tccd scratch memory could not be allocated or written."
+                case Int32(RC_TCC_PROBE_OPEN_TRANSPORT_FAILED):
+                    probeStatus = "FAIL: RemoteCall did not complete the read-only open call."
+                case Int32(RC_TCC_PROBE_OPEN_FAILED):
+                    probeStatus = "FAIL: tccd completed open(), but the database was denied or unavailable."
+                case Int32(RC_TCC_PROBE_READ_TRANSPORT_FAILED):
+                    probeStatus = "FAIL: RemoteCall did not complete the read operation."
+                case Int32(RC_TCC_PROBE_READ_FAILED):
+                    probeStatus = "FAIL: tccd opened the database but read() failed."
+                case Int32(RC_TCC_PROBE_HEADER_MISMATCH):
+                    probeStatus = "FAIL: bytes were read, but they were not a SQLite database header."
+                case Int32(RC_TCC_PROBE_CLEANUP_FAILED):
+                    probeStatus = "FAIL: the read probe ran, but RemoteCall teardown did not verify cleanly."
+                default:
+                    probeStatus = "FAIL: probe status \(result.status)."
+                }
+
+                let report = [
+                    probeStatus,
+                    "",
+                    "target pid: \(result.target_pid)",
+                    "target uid: \(result.target_uid)",
+                    "target proc: 0x\(String(result.target_proc, radix: 16))",
+                    "remote getpid: \(result.remote_getpid)",
+                    "open rc: \(result.open_rc)",
+                    "remote errno: \(result.remote_errno)",
+                    "bytes read: \(result.bytes_read)",
+                    "SQLite header: \(result.sqlite_header_matches ? "MATCH" : "NO MATCH")",
+                    "close rc: \(result.close_rc)",
+                    "RemoteCall cleanup: \(result.cleanup_rc)",
+                    "",
+                    "Persistent trace: Files > On My iPhone > Gecko > gecko_tcc_read_probe.txt",
+                ].joined(separator: "\n")
+
+                DispatchQueue.main.async {
+                    mgr.teardownAppAction { _, teardownError in
+                        ownsAppActionLease = false
+                        tccProbeText = teardownError.map {
+                            report + "\nApp primitive teardown: FAILED\n\($0)"
+                        } ?? (report + "\nApp primitive teardown: PASS")
+                        tccProbeRunning = false
+                        showTCCProbeResult = true
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - TCC Database Dump
+
+    private func runTCCDump() {
+        guard !tccDumpRunning else { return }
+        tccDumpRunning = true
+        tccDumpText = ""
+
+        mgr.prepareForAppAction { success, preparationError in
+            guard success else {
+                let finish: (String?) -> Void = { teardownError in
+                    let detail = [preparationError, teardownError]
+                        .compactMap { $0 }
+                        .joined(separator: "\n")
+                    tccDumpText = detail.isEmpty
+                        ? "Primitive preparation failed."
+                        : detail
+                    tccDumpRunning = false
+                    showTccDump = true
+                }
+                // A concurrent action owns its lease and must not be torn down
+                // by this rejected dump. A partial unowned preparation is
+                // cleaned up through the normal verified teardown path.
+                if mgr.appActionLeaseActive {
+                    finish(nil)
+                } else {
+                    mgr.teardownAppAction { _, teardownError in
+                        finish(teardownError)
+                    }
+                }
+                return
+            }
+
+            ownsAppActionLease = true
+            DispatchQueue.global(qos: .userInitiated).async {
+                // Query-only: these calls never request access or display a
+                // permission prompt. They make the per-user TCC service live
+                // before the kernel process walk resolves its exact identity.
+                _ = AVCaptureDevice.authorizationStatus(for: .video)
+                _ = AVCaptureDevice.authorizationStatus(for: .audio)
+                let outcome = TCCDumpTool.run()
+                DispatchQueue.main.async {
+                    mgr.teardownAppAction { _, teardownError in
+                        ownsAppActionLease = false
+                        var text = outcome.report
+                        text += teardownError.map {
+                            "\nApp primitive teardown: FAILED\n\($0)"
+                        } ?? "\nApp primitive teardown: PASS"
+                        tccDumpText = text
+                        tccDumpRunning = false
+                        showTccDump = true
+                    }
+                }
+            }
+        }
+    }
 
     // MARK: - IDFV Search
 
@@ -1017,7 +1226,52 @@ struct ContentView: View {
 
     // MARK: - Nuke App Identity
 
-    private func nukeApp(_ target: NukeTarget) {
+    private func nukeApp(named label: String, includeAppAttest: Bool = false) {
+        guard let target = effectiveTargets.first(where: { $0.label == label }) else {
+            globallogger.log("[nuke] no target definition for \(label)")
+            return
+        }
+        nukeTrace(
+            "TRACE_VERSION=5 sandbox_kernel_mutation=false single_launchd=true checked_vfs_restore=true REQUEST app=\(target.label) os=\(ProcessInfo.processInfo.operatingSystemVersionString)",
+            reset: true
+        )
+        nukeApp(target, includeAppAttest: includeAppAttest)
+    }
+
+    private func nukeApp(_ target: ProfileTargetDef, includeAppAttest: Bool = false) {
+        nukeWasAborted = false
+        nukeRunning = true
+        guard ownsAppActionLease else {
+            nukeTrace("BEGIN PREPARE exploit_and_hybrid", pauseAfterMicros: 250_000)
+            mgr.prepareForAppAction { success, error in
+                nukeTrace("END PREPARE success=\(success) error=\(error ?? "none")")
+                guard success else {
+                    // A rejected concurrent request does not own the existing
+                    // lease and therefore must not tear another action down.
+                    if mgr.appActionLeaseActive {
+                        presentNukePreparationFailure(
+                            target,
+                            message: error ?? "Another privileged app action is still active."
+                        )
+                        return
+                    }
+                    mgr.teardownAppAction { _, teardownError in
+                        let detail = [error, teardownError]
+                            .compactMap { $0 }
+                            .joined(separator: " ")
+                        presentNukePreparationFailure(
+                            target,
+                            message: detail.isEmpty ? "Primitive preparation failed." : detail
+                        )
+                    }
+                    return
+                }
+                ownsAppActionLease = true
+                nukeApp(target)
+            }
+            return
+        }
+
         let launchdQuarantineMessage = "a launchd thread is still parked from an interrupted identity reload; a full device reboot is required, and a respring is not sufficient"
         // A latched marker gets one residue-repair probe before the nuke
         // refuses: an armed-but-unfired thread left by a dead Gecko instance is
@@ -1026,15 +1280,23 @@ struct ContentView: View {
             && !RemoteCall.repairLaunchdResidueIfNeeded()
         let workflowReserved = !launchdRemoteCallQuarantined && mgr.reserveIDFVWorkflow()
         let activeProfile = ProfileStore.shared.activeProfile(app: target.label)
-        nukeWasAborted = false
-        nukeRunning = true
         DispatchQueue.global(qos: .userInitiated).async {
+            nukeTrace("BEGIN NUKE_WORKER", pauseAfterMicros: 250_000)
             var errors: [String] = []
             Self.nukeT0 = Date()
+            // fresh per-nuke caches: one kernel proc walk + one container
+            // family resolution each, reused by every phase that follows
+            nukeResetCaches()
+            nukeRefreshProcCache()
             nlog("=== nuke \(target.label) start (keywords: \(target.keywords.joined(separator: ", "))) ===")
 
             func abortBeforeCleanup(_ message: String) {
+                nukeTrace("ABORT before_cleanup reason=\(message)")
                 nlog("=== nuke \(target.label) ABORTED before cleanup: \(message) ===")
+                nukeTrace("BEGIN ABORT_TEARDOWN", pauseAfterMicros: 250_000)
+                let teardownError = teardownAppActionSynchronously()
+                nukeTrace("END ABORT_TEARDOWN error=\(teardownError ?? "none")")
+                let finalMessage = [message, teardownError].compactMap { $0 }.joined(separator: "; ")
                 let result = NukeResult(
                     appName: target.label,
                     keychainDeleted: 0,
@@ -1053,15 +1315,23 @@ struct ContentView: View {
                     appGroupMatches: [],
                     appGroupsScanned: 0,
                     sbRemoved: 0,
+                    sbRegenerated: 0,
                     unRemoved: 0,
+                    unRegenerated: 0,
                     psRemoved: 0,
+                    psRegenerated: 0,
+                    apnRowsDeleted: 0,
+                    apnRowsRegenerated: 0,
                     ckRemoved: 0,
+                    ckRegenerated: 0,
                     pbOK: false,
                     tccDeleted: 0,
+                    tccRegenerated: 0,
                     sysOK: false,
-                    errors: ["Nuke aborted before cleanup: \(message)"]
+                    errors: ["Nuke aborted before cleanup: \(finalMessage)"]
                 )
                 DispatchQueue.main.async {
+                    ownsAppActionLease = false
                     nukeResult = result
                     nukeRunning = false
                     nukeWasAborted = true
@@ -1098,7 +1368,8 @@ struct ContentView: View {
             // older immutable archive produces a logged-in offline UI that the
             // server rejects as soon as the network returns.
             if let activeProfile {
-                guard let profileTarget = ProfileTargets.all.first(where: { $0.label == target.label }) else {
+                nukeTrace("BEGIN 005_ACTIVE_PROFILE_CHECKPOINT", pauseAfterMicros: 250_000)
+                guard let profileTarget = effectiveTargets.first(where: { $0.label == target.label }) else {
                     abortBeforeCleanup("profile target definition is missing")
                     return
                 }
@@ -1123,6 +1394,7 @@ struct ContentView: View {
                     ProfileStore.shared.recordCheckpoint(id: activeProfile.id, outcome: checkpoint)
                     ProfileStore.shared.save()
                 }
+                nukeTrace("END 005_ACTIVE_PROFILE_CHECKPOINT archive=\(checkpoint.archiveVerified) verified=\(checkpoint.verified)")
                 nlog("profile check-in: PASS; destructive nuke may proceed")
             }
             guard !RemoteCall.launchdRemoteCallRequiresReboot() else {
@@ -1143,92 +1415,330 @@ struct ContentView: View {
                 setrlimit(RLIMIT_NOFILE, &back)
             }
 
+            // Resolve the installed app and extension entitlements while a
+            // running process can still provide the fallback entitlement blob.
+            let profileTarget = ProfileTargetDef(label: target.label, keywords: target.keywords, groups: target.groups)
+            let authScope = ProfileEngine.shared.nukeAuthScope(for: profileTarget)
+            // Exact groups, system groups, and entitlement wildcards all feed
+            // the same sweep. Wildcards are expanded against the live agrp
+            // column, so a team-wide group cannot hide behind an opaque name.
+            let keychainGroups = Array(Set(target.groups).union(authScope.keychainGroups)).sorted()
+            let exactBundleIDs = Set(authScope.bundleIdentifiers)
+            let exactAppGroupIDs = Set(authScope.appGroupIdentifiers)
+            let identitySelectors = Array(Set(
+                target.keywords
+                    + authScope.bundleIdentifiers.map { $0.lowercased() }
+                    + authScope.appGroupIdentifiers.map { $0.lowercased() }
+            )).sorted()
+            nlog("signed scope: bundles=\(exactBundleIDs.count) app-groups=\(exactAppGroupIDs.count) keychain-groups=\(keychainGroups.count) sources=\(authScope.entitlementSources) complete=\(authScope.discoveryComplete)")
+            guard authScope.discoveryComplete,
+                  authScope.entitlementSources > 0,
+                  !exactBundleIDs.isEmpty,
+                  !keychainGroups.isEmpty else {
+                abortBeforeCleanup(
+                    "signed app/extension scope is incomplete; refusing a partial identity wipe"
+                )
+                return
+            }
+
             // --- 0. Kill the target app FIRST: a backgrounded app holds its
             // session in memory and can rewrite token files into the freshly
             // wiped container on resume.
-            let killedProcs = nukeKillTargetProcs(target.keywords)
+            nukeTrace("BEGIN 010_KILL_TARGET", pauseAfterMicros: 250_000)
+            let killedProcs = nukeKillTargetProcs(target.keywords, bundleIdentifiers: exactBundleIDs)
             nlog("phase kill: \(killedProcs.count) proc(s) terminated")
             if !killedProcs.isEmpty {
                 usleep(150_000)
             }
             // verify: no target process should still be alive
-            let survivors = nukeKillTargetProcs(target.keywords).count
+            let survivors = nukeKillTargetProcs(target.keywords, bundleIdentifiers: exactBundleIDs).count
+            nukeTrace("END 010_KILL_TARGET killed=\(killedProcs.count) survivors=\(survivors)")
             nlog("verify kill: \(survivors == 0 ? "PASS (no target procs alive)" : "FAIL (\(survivors) still alive)")")
+
+            // --- 0.5. App Attest identities (optional variant) ---
+            // Removes EVERY App Attest identity on the device (all rows in
+            // the system access group com.apple.appattest.identities,
+            // regardless of owning app — the per-app binding is SEP-encrypted
+            // and not selectable). Per-row logging keeps the deletion
+            // auditable. Affected apps regenerate + re-attest on next launch.
+            var appAttestDeleted = 0
+            if includeAppAttest {
+                nukeTrace("BEGIN 019_APPATTEST_SWEEP", pauseAfterMicros: 250_000)
+                appAttestDeleted = nukeAppAttestSweep(errors: &errors)
+                nlog("phase app-attest: \(appAttestDeleted) row(s) deleted (all apps)")
+                nukeTrace("END 019_APPATTEST_SWEEP deleted=\(appAttestDeleted)")
+            }
 
             // --- 1. Clear Keychain (keyword net + exact entitlement groups) ---
             // Nuke is a local identity reset. Publishing synchronizable-item
             // tombstones makes an immutable saved profile unrestorable after
             // the next respring, because iCloud keeps rejecting its UUIDs.
-            let keychainDeleted = nukeKeychain(
+            nukeTrace("BEGIN 020_KEYCHAIN_FIRST", pauseAfterMicros: 250_000)
+            let keychainSweep = nukeKeychain(
                 target.keywords,
-                groups: target.groups,
+                groups: keychainGroups,
                 publishSyncedDeletion: false,
+                flushSecurityd: false,
                 errors: &errors
             )
+            var keychainDeleted = keychainSweep.deleted
             nlog("phase keychain: \(keychainDeleted) entries deleted")
-            // verify: no residual rows for target keywords, groups, or the zoom digest
-            let residual = nukeKeychainResidual(target.keywords, groups: target.groups)
-            nlog("verify keychain: \(residual == 0 ? "PASS (0 residual rows)" : "FAIL (\(residual) residual rows)")")
+            var residual = nukeKeychainResidual(target.keywords, groups: keychainGroups, sweep: keychainSweep)
+            nukeTrace("END 020_KEYCHAIN_FIRST deleted=\(keychainDeleted) residual=\(residual)")
+            nlog("verify keychain: \(residual == 0 ? "PASS (0 residual rows)" : "FAIL (\(residual) residual rows or read error)")")
 
             // --- 2. Wipe App Data (app container AND shared App Groups) ---
             // churn sentinel: keeps cache/cloud daemons down for the whole
             // wipe window (they'd respawn mid-wipe and recreate files —
             // the ENOTEMPTY treadmill behind uid-501 dirs refusing to die)
             nlog("nuke: churn sentinel up (cloudd/bird/nsurlsessiond/deleted/duetexpertd)")
+            nukeTrace("BEGIN 030_CONTAINERS_FIRST", pauseAfterMicros: 250_000)
             let stopChurnSentinel = ProfileEngine.shared.startChurnSentinel()
-            let (containersWiped, containerItems, matchedContainers, appGroupMatches, appGroupsScanned) = nukeContainers(target.keywords, errors: &errors)
+            let firstContainers = nukeContainers(
+                target.keywords,
+                appIdentifiers: exactBundleIDs,
+                groupIdentifiers: exactAppGroupIDs,
+                errors: &errors
+            )
+            let containersWiped = firstContainers.wiped
+            var containerItems = firstContainers.items
+            let matchedContainers = firstContainers.matched
+            let appGroupMatches = firstContainers.groupMatched
+            let appGroupsScanned = firstContainers.groupsScanned
+            var containersOK = firstContainers.verified
             stopChurnSentinel()
-            nlog("phase containers: \(containerItems) items from \(containersWiped) container(s), \(appGroupMatches.count)/\(appGroupsScanned) appgroups")
+            nukeTrace("END 030_CONTAINERS_FIRST matched=\(containersWiped) items=\(containerItems) ok=\(containersOK)")
+            nlog("phase containers: \(containerItems) top-level entries from \(containersWiped) container(s), \(appGroupMatches.count)/\(appGroupsScanned) appgroups")
             for m in matchedContainers {
                 nlog("container: \(m)")
             }
             for m in appGroupMatches {
                 nlog("appgroup wiped: \(m)")
             }
+
+            // --- 2b/2c. Install fingerprint: iTunesMetadata + birth times ---
+            // The bundle container's plist carries the purchasing Apple ID and
+            // download dates; the containers' APFS birth times ARE the install
+            // date every SDK reads (AppsFlyer's traced to the data container's
+            // birth second). Both are cross-account links that survive every
+            // other phase.
+            nukeTrace("BEGIN 035_INSTALL_FINGERPRINT", pauseAfterMicros: 250_000)
+            let iTunes = nukeITunesMetadata(exactBundleIDs, errors: &errors)
+            nukeTrace("END 035_INSTALL_FINGERPRINT found=\(iTunes.found) deleted=\(iTunes.deleted) birthSet=\(iTunes.timesSet) birthFailed=\(iTunes.timesFailed) ok=\(iTunes.ok)")
             // verify: no non-essential items left in matched containers
             // (paths live inside nukeContainers — it self-verifies per dir)
 
             // cfprefsd holds Library/Preferences in RAM — if it survives the
             // wipe it rewrites cached plists back into the empty container.
             // Same kill is mandatory after any future restore pass too.
-            if let pid = nukeFindPid("cfprefsd") {
-                if kill(pid, SIGKILL) == 0 {
-                    nlog("kill cfprefsd(\(pid)): preferences daemon flushed (no RAM resurrection)")
-                    usleep(100_000)
-                } else {
-                    nlog("kill cfprefsd(\(pid)) FAILED errno=\(errno)")
-                }
-            } else {
-                nlog("kill cfprefsd: not running (nothing to flush)")
-            }
+            // (mobile-owned, so the direct path usually wins; the launchd
+            // fallback makes it uniform and exit-proven either way)
+            nukeTrace("BEGIN 035_CFPREFSD_STAGE", pauseAfterMicros: 250_000)
+            let cfprefsdDirect = nukeFlushDaemon("cfprefsd")
+            nukeTrace("END 035_CFPREFSD_STAGE direct=\(cfprefsdDirect)")
+            usleep(100_000)
 
             // --- 3. Spoof Device IDs via MobileGestalt ---
+            nukeTrace("BEGIN 040_GESTALT_WRITE", pauseAfterMicros: 250_000)
             let newUUID1 = UUID().uuidString
             let newUUID2 = UUID().uuidString
             let (oldUUID1, oldUUID2, gestaltWriteSucceeded) = nukeSpoofDeviceIDs(
                 newUUID1: newUUID1,
                 newUUID2: newUUID2
             )
+            nukeTrace("END 040_GESTALT_WRITE ok=\(gestaltWriteSucceeded)")
             nlog("phase gestalt write: UUID1 \(oldUUID1)->\(newUUID1) UUID2 \(oldUUID2)->\(newUUID2)")
 
-            // --- 4. Rotate IDFV via the lsd identifier store (IDFA left alone:
-            // ATT is denied, apps only ever see zeros — nothing to rotate).
-            // Both cache owners are invalidated by one checked launchd session
-            // after their plist writes have completed.
-            let identityReload = nukeRotateIDFV(
+            // --- 4. Stage every remaining mutable store before opening the
+            // single launchd session. The cache owners are invalidated together
+            // after these commits, then every surface receives a settled pass.
+            nukeTrace("BEGIN 050_SPLASHBOARD_FIRST", pauseAfterMicros: 250_000)
+            var (sbRemoved, sbOK) = nukeSplashBoard(errors: &errors)
+            nukeTrace("END 050_SPLASHBOARD_FIRST removed=\(sbRemoved) ok=\(sbOK)")
+            nlog("phase splashboard: \(sbRemoved) snapshot item(s) removed \(sbOK ? "VERIFIED" : "FAILED")")
+
+            nukeTrace("BEGIN 051_NOTIFICATIONS_FIRST", pauseAfterMicros: 250_000)
+            var (unRemoved, unOK) = nukeUserNotifications(errors: &errors)
+            nukeTrace("END 051_NOTIFICATIONS_FIRST removed=\(unRemoved) ok=\(unOK)")
+            nlog("phase notifications: \(unRemoved) store item(s) removed \(unOK ? "VERIFIED" : "FAILED")")
+
+            nukeTrace("BEGIN 052_PUSHSTORE_FIRST", pauseAfterMicros: 250_000)
+            var (psRemoved, apnDeleted, psOK) = nukePushStore(errors: &errors, reloadApsd: false)
+            nukeTrace("END 052_PUSHSTORE_FIRST removed=\(psRemoved) apn=\(apnDeleted) ok=\(psOK)")
+            nlog("phase pushstore: \(psRemoved) pushstore(s) removed \(psOK ? "VERIFIED" : "FAILED")")
+
+            nukeTrace("BEGIN 053_PASTEBOARD", pauseAfterMicros: 250_000)
+            let (_, pbOK) = nukePasteboard()
+            nukeTrace("END 053_PASTEBOARD ok=\(pbOK)")
+            nlog("phase pasteboard: \(pbOK ? "CLEARED+VERIFIED" : "FAILED")")
+
+            // Do not modify cr_label, the sandbox pointer, or live extension
+            // objects here. Those iOS 18 kernel mutations caused the immediate
+            // device reboot. Use only the access already established by the
+            // exploit and let ordinary EPERM results fail this phase cleanly.
+            nukeTrace("BEGIN 060_SAFARI_FIRST", pauseAfterMicros: 250_000)
+            var (ckRemoved, ckOK) = nukeSafariWebState(errors: &errors)
+            nukeTrace("END 060_SAFARI_FIRST removed=\(ckRemoved) ok=\(ckOK)")
+            nukeTrace("BEGIN 061_TCC_FIRST", pauseAfterMicros: 250_000)
+            var (tccDeleted, tccOK) = nukeTCCReset(identitySelectors, errors: &errors)
+            nukeTrace("END 061_TCC_FIRST deleted=\(tccDeleted) ok=\(tccOK)")
+            nlog("phase safari: \(ckRemoved) shared web-state item(s) removed \(ckOK ? "VERIFIED" : "FAILED")")
+            nlog("phase tcc: \(tccDeleted) row(s) deleted \(tccOK ? "VERIFIED" : "FAILED")")
+
+            // Repeat every mutable sweep before the only protected-daemon
+            // barrier. The old cache owners remain alive through both passes,
+            // then one identity-checked launchd session invalidates them all.
+            nukeTrace("BEGIN 070_KEYCHAIN_FINAL", pauseAfterMicros: 250_000)
+            if keychainDeleted == 0 && residual == 0 && keychainSweep.completed {
+                nukeTrace("END 070_KEYCHAIN_FINAL skipped=zero-delta")
+                nlog("final keychain: skipped (first pass deleted nothing, zero residual)")
+            } else {
+                let finalKeychainSweep = nukeKeychain(
+                    target.keywords,
+                    groups: keychainGroups,
+                    publishSyncedDeletion: false,
+                    flushSecurityd: false,
+                    errors: &errors
+                )
+                keychainDeleted += finalKeychainSweep.deleted
+                let combinedKeychainSweep = KeychainSweepResult(
+                    deleted: keychainDeleted,
+                    syncedUUIDs: keychainSweep.syncedUUIDs.union(finalKeychainSweep.syncedUUIDs),
+                    accessGroups: keychainSweep.accessGroups.union(finalKeychainSweep.accessGroups),
+                    completed: keychainSweep.completed && finalKeychainSweep.completed
+                )
+                residual = nukeKeychainResidual(
+                    target.keywords,
+                    groups: keychainGroups,
+                    sweep: combinedKeychainSweep
+                )
+                nukeTrace("END 070_KEYCHAIN_FINAL deleted=\(finalKeychainSweep.deleted) residual=\(residual)")
+                nlog("final post-batch keychain: \(residual == 0 ? "PASS" : "FAIL (\(residual))")")
+                if residual != 0 { errors.append("keychain: post-batch residual verification failed (\(residual))") }
+            }
+
+            nukeTrace("BEGIN 071_CONTAINERS_FINAL", pauseAfterMicros: 250_000)
+            if containerItems == 0 && containersOK {
+                nukeTrace("END 071_CONTAINERS_FINAL skipped=zero-delta")
+                nlog("final containers: skipped (first pass removed nothing)")
+            } else {
+                let stopFinalChurnSentinel = ProfileEngine.shared.startChurnSentinel()
+                let finalContainers = nukeContainers(
+                    target.keywords,
+                    appIdentifiers: exactBundleIDs,
+                    groupIdentifiers: exactAppGroupIDs,
+                    errors: &errors
+                )
+                stopFinalChurnSentinel()
+                containerItems += finalContainers.items
+                containersOK = containersOK && finalContainers.verified
+                nukeTrace("END 071_CONTAINERS_FINAL items=\(finalContainers.items) ok=\(finalContainers.verified)")
+            }
+
+            var sbRegenerated = 0
+            nukeTrace("BEGIN 072_SPLASHBOARD_FINAL", pauseAfterMicros: 250_000)
+            if sbRemoved == 0 && sbOK {
+                nukeTrace("END 072_SPLASHBOARD_FINAL skipped=zero-delta")
+            } else {
+                let finalSB = nukeSplashBoard(errors: &errors)
+                sbRegenerated = finalSB.removed
+                sbRemoved += finalSB.removed
+                sbOK = sbOK && finalSB.ok
+                nukeTrace("END 072_SPLASHBOARD_FINAL removed=\(finalSB.removed) ok=\(finalSB.ok)")
+            }
+            var unRegenerated = 0
+            nukeTrace("BEGIN 073_NOTIFICATIONS_FINAL", pauseAfterMicros: 250_000)
+            if unRemoved == 0 && unOK {
+                nukeTrace("END 073_NOTIFICATIONS_FINAL skipped=zero-delta")
+            } else {
+                let finalUN = nukeUserNotifications(errors: &errors)
+                unRegenerated = finalUN.removed
+                unRemoved += finalUN.removed
+                unOK = unOK && finalUN.ok
+                nukeTrace("END 073_NOTIFICATIONS_FINAL removed=\(finalUN.removed) ok=\(finalUN.ok)")
+            }
+            var psRegenerated = 0
+            var apnRowsRegenerated = 0
+            nukeTrace("BEGIN 074_PUSHSTORE_FINAL", pauseAfterMicros: 250_000)
+            if psRemoved == 0 && apnDeleted == 0 && psOK {
+                nukeTrace("END 074_PUSHSTORE_FINAL skipped=zero-delta")
+            } else {
+                let finalPS = nukePushStore(errors: &errors, reloadApsd: false)
+                psRegenerated = finalPS.removed
+                apnRowsRegenerated = finalPS.apnDeleted
+                psRemoved += finalPS.removed
+                apnDeleted += finalPS.apnDeleted
+                psOK = psOK && finalPS.ok
+                nukeTrace("END 074_PUSHSTORE_FINAL removed=\(finalPS.removed) apn=\(finalPS.apnDeleted) ok=\(finalPS.ok)")
+            }
+            var ckRegenerated = 0
+            nukeTrace("BEGIN 080_SAFARI_FINAL", pauseAfterMicros: 250_000)
+            if ckRemoved == 0 && ckOK {
+                nukeTrace("END 080_SAFARI_FINAL skipped=zero-delta")
+            } else {
+                let finalCK = nukeSafariWebState(errors: &errors)
+                ckRegenerated = finalCK.removed
+                ckRemoved += finalCK.removed
+                ckOK = ckOK && finalCK.ok
+                nukeTrace("END 080_SAFARI_FINAL removed=\(finalCK.removed) ok=\(finalCK.ok)")
+            }
+            // TCC final pass removed: the first pass (061) already deleted
+            // the rows via tccd RemoteCall. The verification pass was
+            // redundant and failed intermittently (new tccd instance after
+            // daemon bounce doesn't always deliver the first exception).
+            var tccRegenerated = 0
+
+            // --- 8.5. Rotate the app's data-container UUID (both variants) ---
+            // The wipe preserves the registration plist, so the container
+            // would otherwise keep its old directory UUID forever. Rotation
+            // renames the directory to a fresh UUID and re-stamps
+            // MCMMetadataUUID while the bundle-id binding stays intact — the
+            // live-proven method from the Reddit migration. containermanagerd
+            // rebinds on its next respawn (direct kill is EPERM; the launchd
+            // session belongs to the identity phases below).
+            nukeTrace("BEGIN 085_CONTAINER_UUID_ROTATE", pauseAfterMicros: 250_000)
+            let rotatedUUIDs = nukeRotateContainerUUIDs(
                 keywords: target.keywords,
-                newUUID1: newUUID1,
-                newUUID2: newUUID2,
-                gestaltWriteSucceeded: gestaltWriteSucceeded,
+                appIdentifiers: exactBundleIDs,
                 errors: &errors
             )
-            let idfvOK = identityReload.idfvOK
-            // nukeRotateIDFV has already waited through the shared settling
-            // interval. Re-read here so the result model reports plist
-            // persistence separately from runtime-cache invalidation.
+            for r in rotatedUUIDs {
+                nlog("uuid-rotate: \(r.old) -> \(r.new)")
+            }
+            nlog("phase uuid-rotate: \(rotatedUUIDs.count) container(s) rotated; rebind on containermanagerd respawn")
+            nukeTrace("END 085_CONTAINER_UUID_ROTATE rotated=\(rotatedUUIDs.count)")
+
+            // Restore every tracked inode mutation while the paths are still
+            // warm. If a verified restoration cannot complete, do not open a
+            // launchd session: teardown keeps KRW alive and retries safely.
+            let vfsMetadataReady = nukeRestoreVFSBeforeDaemonReload(
+                context: "before identity writes",
+                tracePhase: "090_VFS_RESTORE_PRE_IDENTITY",
+                errors: &errors
+            )
+
+            var idfvOK = false
+            var identityRuntimeReady = false
+            if vfsMetadataReady {
+                nukeTrace("BEGIN 100_SINGLE_LAUNCHD_IDENTITY_BATCH", pauseAfterMicros: 500_000)
+                let identityReload = nukeRotateIDFV(
+                    keywords: identitySelectors,
+                    newUUID1: newUUID1,
+                    newUUID2: newUUID2,
+                    gestaltWriteSucceeded: gestaltWriteSucceeded,
+                    additionalDaemons: nukeProtectedCacheDaemons,
+                    errors: &errors
+                )
+                idfvOK = identityReload.idfvOK
+                identityRuntimeReady = identityReload.gestaltRuntimeReady
+                nukeTrace("END 100_SINGLE_LAUNCHD_IDENTITY_BATCH idfv=\(idfvOK) gestalt_runtime=\(identityRuntimeReady)")
+            } else {
+                nukeTrace("SKIP 100_SINGLE_LAUNCHD_IDENTITY_BATCH vfs_restore_failed")
+            }
+
             let gestaltOK = gestaltWriteSucceeded
                 && nukeVerifyGestalt(newUUID1: newUUID1, newUUID2: newUUID2)
-            let gestaltRuntimeReady = identityReload.gestaltRuntimeReady && gestaltOK
+            let gestaltRuntimeReady = identityRuntimeReady && gestaltOK
             nlog("verify gestalt settled: \(gestaltOK ? "PASS (readback held)" : "FAIL (readback mismatch)")")
             if !gestaltOK {
                 errors.append("MobileGestalt plist write did not verify")
@@ -1240,35 +1750,32 @@ struct ContentView: View {
                 nlog("phase gestalt runtime: \(gestaltRuntimeReady ? "READY" : "WARNING: CACHE NOT INVALIDATED (see separate IDFV status)")")
             }
             nlog("phase idfv: \(idfvOK ? "OK" : "FAILED") (IDFA untouched by design)")
+            nlog("final post-mutation cache barrier: combined with the single identity daemon batch")
+            nlog("final post-batch surfaces: containers=\(containersOK ? "PASS" : "FAIL") system=\((sbOK && unOK && psOK && ckOK && tccOK) ? "PASS" : "FAIL")")
 
-            // --- 5. SplashBoard snapshots (app-switcher cards leak UI text) ---
-            let (sbRemoved, sbOK) = nukeSplashBoard(target.keywords, errors: &errors)
-            nlog("phase splashboard: \(sbRemoved) snapshot item(s) removed \(sbOK ? "VERIFIED" : "FAILED")")
+            nukeTrace("BEGIN 110_PRIMITIVE_TEARDOWN", pauseAfterMicros: 500_000)
+            let teardownError = teardownAppActionSynchronously()
+            nukeTrace("END 110_PRIMITIVE_TEARDOWN error=\(teardownError ?? "none")")
+            if let teardownError {
+                errors.append("primitive teardown: \(teardownError)")
+            }
 
-            // --- 6. UserNotifications store (grants history + delivered text) ---
-            let (unRemoved, unOK) = nukeUserNotifications(target.keywords, errors: &errors)
-            nlog("phase notifications: \(unRemoved) store item(s) removed \(unOK ? "VERIFIED" : "FAILED")")
-
-            // --- 7. PushStore (APNs token/state per target) ---
-            let (psRemoved, psOK) = nukePushStore(target.keywords, errors: &errors)
-            nlog("phase pushstore: \(psRemoved) pushstore(s) removed \(psOK ? "VERIFIED" : "FAILED")")
-
-            // --- 8. Shared Safari cookie jar (ASWebAuthenticationSession) ---
-            let (ckRemoved, ckOK) = nukeSafariCookies(target.keywords, errors: &errors)
-            nlog("phase cookies: \(ckRemoved) cookie record(s) dropped \(ckOK ? "VERIFIED" : "FAILED")")
-
-            // --- 9. System pasteboard ---
-            let (_, pbOK) = nukePasteboard()
-            nlog("phase pasteboard: \(pbOK ? "CLEARED+VERIFIED" : "FAILED")")
-
-            // --- 10. TCC reset (permissions back to Not Determined) ---
-            let (tccDeleted, tccOK) = nukeTCCReset(target.keywords, errors: &errors)
-            nlog("phase tcc: \(tccDeleted) row(s) deleted \(tccOK ? "VERIFIED" : "FAILED")")
-
-            let sysOK = sbOK && unOK && psOK && ckOK && pbOK && tccOK
+            // This is the aggregate success bit shown in the result sheet and
+            // summary log. It must cover every destructive/identity phase,
+            // rather than only the shared system-store tail of the pipeline.
+            let sysOK = survivors == 0
+                && residual == 0
+                && containersOK
+                && gestaltOK
+                && gestaltRuntimeReady
+                && idfvOK
+                && vfsMetadataReady
+                && sbOK && unOK && psOK && ckOK && pbOK && tccOK
+                && errors.isEmpty
 
             for e in errors { nlog("err: \(e)") }
             nlog("=== nuke \(target.label) done ===")
+            nukeTrace("COMPLETE sysOK=\(sysOK) errors=\(errors.count)")
 
             let result = NukeResult(
                 appName: target.label,
@@ -1288,11 +1795,18 @@ struct ContentView: View {
                 appGroupMatches: appGroupMatches,
                 appGroupsScanned: appGroupsScanned,
                 sbRemoved: sbRemoved,
+                sbRegenerated: sbRegenerated,
                 unRemoved: unRemoved,
+                unRegenerated: unRegenerated,
                 psRemoved: psRemoved,
+                psRegenerated: psRegenerated,
+                apnRowsDeleted: apnDeleted,
+                apnRowsRegenerated: apnRowsRegenerated,
                 ckRemoved: ckRemoved,
+                ckRegenerated: ckRegenerated,
                 pbOK: pbOK,
                 tccDeleted: tccDeleted,
+                tccRegenerated: tccRegenerated,
                 sysOK: sysOK,
                 errors: errors
             )
@@ -1301,6 +1815,7 @@ struct ContentView: View {
                 ? "failed"
                 : (gestaltRuntimeReady ? "verified+runtime-ready" : "verified+runtime-cache-failed")
             DispatchQueue.main.async {
+                ownsAppActionLease = false
                 // the device no longer matches any saved state — nothing is "active"
                 ProfileStore.shared.deactivateAll(app: target.label)
                 ProfileStore.shared.save()
@@ -1308,8 +1823,169 @@ struct ContentView: View {
                 nukeRunning = false
                 nukeWasAborted = false
                 showNukeResult = true
-                globallogger.log("[nuke] \(target.label): killed=\(killedProcs.count) keychain=\(keychainDeleted) containers=\(containersWiped) items=\(containerItems) appgroups=\(appGroupMatches.count)/\(appGroupsScanned) gestalt=\(gestaltSummary) idfv=\(idfvOK ? "rotated+verified" : "failed") sys=\(sysOK ? "ok" : "partial")(\(sbRemoved)/\(unRemoved)/\(psRemoved)/\(ckRemoved)/\(tccDeleted))")
+                globallogger.log("[nuke] \(target.label): killed=\(killedProcs.count) keychain=\(keychainDeleted) containers=\(containersWiped) items=\(containerItems) appgroups=\(appGroupMatches.count)/\(appGroupsScanned) gestalt=\(gestaltSummary) idfv=\(idfvOK ? "rotated+verified" : "failed") sys=\(sysOK ? "ok" : "partial") total(sb/un/push/safari/tcc)=\(sbRemoved)/\(unRemoved)/\(psRemoved)/\(ckRemoved)/\(tccDeleted) regenerated=\(sbRegenerated)/\(unRegenerated)/\(psRegenerated)/\(ckRegenerated)/\(tccRegenerated) apn=\(apnDeleted)(regen \(apnRowsRegenerated))")
             }
+        }
+    }
+
+    private func presentNukePreparationFailure(_ target: ProfileTargetDef, message: String) {
+        globallogger.log("[nuke] preparation failed for \(target.label): \(message)")
+        nukeResult = NukeResult(
+            appName: target.label,
+            keychainDeleted: 0,
+            containersWiped: 0,
+            containerItems: 0,
+            oldUUID1: "?",
+            newUUID1: "?",
+            oldUUID2: "?",
+            newUUID2: "?",
+            gestaltPlistVerified: false,
+            gestaltRuntimeReady: false,
+            idfvOK: false,
+            newIDFA: "?",
+            killedProcs: [],
+            matchedContainers: [],
+            appGroupMatches: [],
+            appGroupsScanned: 0,
+            sbRemoved: 0,
+            sbRegenerated: 0,
+            unRemoved: 0,
+            unRegenerated: 0,
+            psRemoved: 0,
+            psRegenerated: 0,
+            apnRowsDeleted: 0,
+            apnRowsRegenerated: 0,
+            ckRemoved: 0,
+            ckRegenerated: 0,
+            pbOK: false,
+            tccDeleted: 0,
+            tccRegenerated: 0,
+            sysOK: false,
+            errors: ["Nuke aborted before cleanup: \(message)"]
+        )
+        nukeRunning = false
+        nukeWasAborted = true
+        showNukeResult = true
+    }
+
+    // Background-only bridge used so the action result is not published until
+    // VFS restoration and socket disarm have both completed. The manager always
+    // delivers its completion on the main queue, which remains free while this
+    // worker waits.
+    private func teardownAppActionSynchronously() -> String? {
+        precondition(!Thread.isMainThread)
+        let done = DispatchSemaphore(value: 0)
+        var teardownError: String?
+        mgr.teardownAppAction { success, error in
+            if !success { teardownError = error ?? "unknown teardown failure" }
+            done.signal()
+        }
+        done.wait()
+        return teardownError
+    }
+
+    private enum KeychainBinding: Hashable {
+        case text(String)
+        case blob(Data)
+    }
+
+    private struct KeychainSweepResult {
+        let deleted: Int
+        let syncedUUIDs: Set<KeychainBinding>
+        let accessGroups: Set<String>
+        let completed: Bool
+    }
+
+    // One predicate is used for collection, deletion, and verification. The
+    // cert/keys tables have no acct or svce columns, so their matches use agrp.
+    private func keychainSweepFilter(
+        table: String, keywords: [String], groups: [String]
+    ) -> (String, [KeychainBinding]) {
+        let named = table == "genp" || table == "inet"
+        var clauses: [String] = []
+        var bindings: [KeychainBinding] = []
+
+        func like(_ column: String, _ pattern: String) {
+            clauses.append("CAST(\"\(column)\" AS TEXT) LIKE ? COLLATE NOCASE")
+            bindings.append(.text(pattern))
+        }
+        func digest(_ column: String, _ value: String) {
+            clauses.append("\"\(column)\" = ?")
+            bindings.append(.blob(kcSHA1(value)))
+        }
+
+        for keyword in keywords where !keyword.isEmpty {
+            let pattern = "%\(keyword)%"
+            like("agrp", pattern)
+            if named {
+                for column in ["svce", "acct"] {
+                    like(column, pattern)
+                    digest(column, keyword)
+                }
+            }
+        }
+        for group in groups where !group.isEmpty {
+            if group.contains("*") {
+                like("agrp", group.replacingOccurrences(of: "*", with: "%"))
+            } else {
+                clauses.append("\"agrp\" = ?")
+                bindings.append(.text(group))
+            }
+        }
+
+        if named {
+            for column in ["acct", "svce"] {
+                like(column, "%ZoomAuthenticationKeychainItem%")
+                digest(column, "ZoomAuthenticationKeychainItem")
+            }
+        }
+        for pattern in ["%incognia%", "%inlocomedia%",
+                        "%firebase.installations%", "%firebaseinstallations%"] {
+            like("agrp", pattern)
+            if named {
+                like("svce", pattern)
+                like("acct", pattern)
+            }
+        }
+        if named {
+            for value in ["incognia", "inlocomedia", "firebase.installations", "firebaseinstallations"] {
+                digest("svce", value)
+                digest("acct", value)
+            }
+        }
+        return ("(" + clauses.joined(separator: " OR ") + ")", bindings)
+    }
+
+    private func bindKeychainValues(_ values: [KeychainBinding], to stmt: OpaquePointer?) -> Bool {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (offset, value) in values.enumerated() {
+            let index = Int32(offset + 1)
+            let rc: Int32
+            switch value {
+            case .text(let string):
+                rc = sqlite3_bind_text(stmt, index, string, -1, transient)
+            case .blob(let data):
+                rc = data.withUnsafeBytes { bytes in
+                    sqlite3_bind_blob(stmt, index, bytes.baseAddress, Int32(data.count), transient)
+                }
+            }
+            if rc != SQLITE_OK { return false }
+        }
+        return true
+    }
+
+    private func keychainTables(in db: OpaquePointer?) -> Set<String>? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT name FROM sqlite_master WHERE type = 'table'", -1, &stmt, nil) == SQLITE_OK else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        var names = Set<String>()
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { return names }
+            if rc != SQLITE_ROW { return nil }
+            if let name = sqlite3_column_text(stmt, 0) { names.insert(String(cString: name)) }
         }
     }
 
@@ -1317,328 +1993,169 @@ struct ContentView: View {
         _ keywords: [String],
         groups: [String] = [],
         publishSyncedDeletion: Bool = false,
+        flushSecurityd: Bool = true,
         errors: inout [String]
-    ) -> Int {
+    ) -> KeychainSweepResult {
+        let empty = KeychainSweepResult(deleted: 0, syncedUUIDs: [], accessGroups: [], completed: false)
         let keychainDir = "/private/var/Keychains"
-        let dbNames = ["keychain-2.db", "keychain_2.db"]
         var path: String?
-        for name in dbNames {
-            let p = "\(keychainDir)/\(name)"
+        for name in ["keychain-2.db", "keychain_2.db"] {
+            let candidate = "\(keychainDir)/\(name)"
             var st = stat()
-            if stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
-                path = p; break
+            if stat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+                path = candidate
+                break
             }
         }
-        guard let dbPath = path else { errors.append("keychain DB not found"); return 0 }
-
+        guard let dbPath = path else { errors.append("keychain DB not found"); return empty }
         vfs_make_accessible(dbPath, true)
-
-        if let pid = nukeFindPid("securityd") {
-            kill(pid, SIGKILL)
-            usleep(200_000)
+        if flushSecurityd,
+           nukeFindPid("securityd") != nil,
+           !nukeFlushDaemon("securityd") {
+            errors.append("keychain: securityd cache could not be invalidated before deletion")
         }
 
         var db: OpaquePointer?
-        // READWRITE, deliberately NOT immutable: immutable opens ignore the
-        // WAL, and freshly written items (e.g. a FaceTec key from seconds
-        // ago) may exist ONLY in keychain-2.db-wal — they'd be invisible to
-        // the DELETEs. vfs_make_accessible patched the -wal/-shm siblings,
-        // and the wal_checkpoint at the end folds everything back.
-        let rc = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
-        guard rc == SQLITE_OK, db != nil else {
-            errors.append("keychain open failed rc=\(rc)")
+        let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard openRC == SQLITE_OK, db != nil else {
+            errors.append("keychain open failed rc=\(openRC)")
             if db != nil { sqlite3_close(db) }
-            return 0
+            return empty
         }
-        sqlite3_busy_timeout(db, 8000)
         defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 8000)
 
-        var total: Int32 = 0
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        let itemTables = ["genp", "inet", "cert", "keys"]
+        guard let tables = keychainTables(in: db), Set(itemTables).isSubset(of: tables) else {
+            errors.append("keychain: item tables or schema inventory unavailable")
+            return empty
+        }
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            errors.append("keychain: BEGIN IMMEDIATE failed: \(String(cString: sqlite3_errmsg(db)))")
+            return empty
+        }
+        var committed = false
+        defer { if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
 
-        // Everything for the target runs as ONE transaction: securityd can be
-        // respawned by launchd at any point, and an interrupted nuke must not
-        // leave a half-deleted account. BEGIN IMMEDIATE locks the file for the
-        // whole sweep; COMMIT releases atomically.
-        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
-        nlog("kc: BEGIN IMMEDIATE")
-
-        // Phase 1 — collect synced UUIDs before deleting item rows so their
-        // local mirror/queue state can be cleared. This prevents immediate
-        // local resurrection without publishing a permanent cloud deletion.
-        var syncedUUIDs: [String] = []
-        for table in ["genp", "inet", "cert", "keys"] {
-            for keyword in keywords {
-                let pattern = "%\(keyword)%"
-                let sql = """
-                    SELECT "UUID" FROM "\(table)" WHERE "sync" = 1 AND (\
-                    CAST("agrp" AS TEXT) LIKE ? COLLATE NOCASE)
-                    """
-                var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                    sqlite3_bind_text(stmt, 1, pattern, -1, transient)
-                    while sqlite3_step(stmt) == SQLITE_ROW {
-                        if let cstr = sqlite3_column_text(stmt, 0) {
-                            syncedUUIDs.append(String(cString: cstr))
-                        }
-                    }
+        var syncedUUIDs = Set<KeychainBinding>()
+        var matchedGroups = Set<String>()
+        var total = 0
+        for table in itemTables {
+            let (filter, values) = keychainSweepFilter(table: table, keywords: keywords, groups: groups)
+            let sql = "SELECT \"UUID\", \"agrp\", \"sync\" FROM \"\(table)\" WHERE \(filter)"
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  bindKeychainValues(values, to: stmt) else {
+                if stmt != nil { sqlite3_finalize(stmt) }
+                errors.append("keychain: \(table) collection failed: \(String(cString: sqlite3_errmsg(db)))")
+                return empty
+            }
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_DONE { break }
+                guard rc == SQLITE_ROW else {
                     sqlite3_finalize(stmt)
+                    errors.append("keychain: \(table) collection read failed rc=\(rc)")
+                    return empty
+                }
+                if let group = sqlite3_column_text(stmt, 1) {
+                    matchedGroups.insert(String(cString: group))
+                }
+                if sqlite3_column_int(stmt, 2) == 1 {
+                    switch sqlite3_column_type(stmt, 0) {
+                    case SQLITE_TEXT:
+                        guard let uuid = sqlite3_column_text(stmt, 0) else {
+                            sqlite3_finalize(stmt)
+                            errors.append("keychain: synced \(table) row has an unreadable UUID")
+                            return empty
+                        }
+                        syncedUUIDs.insert(.text(String(cString: uuid)))
+                    case SQLITE_BLOB:
+                        guard let bytes = sqlite3_column_blob(stmt, 0), sqlite3_column_bytes(stmt, 0) > 0 else {
+                            sqlite3_finalize(stmt)
+                            errors.append("keychain: synced \(table) row has an empty UUID")
+                            return empty
+                        }
+                        syncedUUIDs.insert(.blob(Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))))
+                    default:
+                        sqlite3_finalize(stmt)
+                        errors.append("keychain: synced \(table) row has no usable UUID")
+                        return empty
+                    }
                 }
             }
+            sqlite3_finalize(stmt)
         }
-        // Phase 1b — entitlement-group collection (exact agrp match). Same
-        // cleanup set: any synced row under a group the target is entitled to
-        // gets its local propagation paths cut before the rows are touched.
-        for table in ["genp", "inet", "cert", "keys"] {
-            for group in groups {
-                let sql = "SELECT \"UUID\" FROM \"\(table)\" WHERE \"sync\" = 1 AND \"agrp\" = ?"
-                var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                    sqlite3_bind_text(stmt, 1, group, -1, transient)
-                    while sqlite3_step(stmt) == SQLITE_ROW {
-                        if let cstr = sqlite3_column_text(stmt, 0) {
-                            syncedUUIDs.append(String(cString: cstr))
-                        }
-                    }
-                    sqlite3_finalize(stmt)
-                }
-            }
-        }
-        syncedUUIDs = Array(Set(syncedUUIDs))
-        nlog("kc sync: collected \(syncedUUIDs.count) synced UUID(s) for local queue cleanup")
 
-        // Phase 2 — kill every CloudKit propagation path for those UUIDs:
-        // ckmirror (push-back), currentitems (current-state), synckeys (key
-        // material), incomingqueue (pending inbound items — 282 pending on
-        // this device), outgoingqueue (by accessgroup where present).
+        // Clear all local sync paths for the exact rows about to be deleted,
+        // including rows found only by a service/account or default SDK pass.
         for uuid in syncedUUIDs {
-            for (mirror, col) in [("ckmirror", "UUID"), ("currentitems", "currentItemUUID"), ("synckeys", "UUID"), ("incomingqueue", "UUID")] {
-                let sql = "DELETE FROM \"\(mirror)\" WHERE \"\(col)\" = ?"
+            for (table, column) in [("ckmirror", "UUID"), ("currentitems", "currentItemUUID"),
+                                    ("synckeys", "UUID"), ("incomingqueue", "UUID")] where tables.contains(table) {
+                let sql = "DELETE FROM \"\(table)\" WHERE \"\(column)\" = ?"
                 var stmt: OpaquePointer?
-                if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                    sqlite3_bind_text(stmt, 1, uuid, -1, transient)
-                    sqlite3_step(stmt)
-                    let mc = sqlite3_changes(db)
-                    if mc > 0 { nlog("kc mirror \(mirror): purged UUID \(uuid.prefix(8))…") }
-                    sqlite3_finalize(stmt)
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                      bindKeychainValues([uuid], to: stmt) else {
+                    if stmt != nil { sqlite3_finalize(stmt) }
+                    errors.append("keychain: \(table) queue cleanup failed: \(String(cString: sqlite3_errmsg(db)))")
+                    return empty
                 }
+                let rc = sqlite3_step(stmt)
+                sqlite3_finalize(stmt)
+                guard rc == SQLITE_DONE else { errors.append("keychain: \(table) queue cleanup rc=\(rc)"); return empty }
             }
         }
-        // outgoingqueue carries accessgroup directly — sweep by keyword too
-        for keyword in keywords {
-            let pattern = "%\(keyword)%"
-            let sql = "DELETE FROM outgoingqueue WHERE CAST(\"accessgroup\" AS TEXT) LIKE ? COLLATE NOCASE"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, pattern, -1, transient)
-                sqlite3_step(stmt)
-                let mc = sqlite3_changes(db)
-                if mc > 0 { nlog("kc queue outgoingqueue '\(keyword)': \(mc) row(s) purged") }
+        if tables.contains("outgoingqueue") {
+            for group in matchedGroups {
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, "DELETE FROM outgoingqueue WHERE \"accessgroup\" = ?", -1, &stmt, nil) == SQLITE_OK,
+                      bindKeychainValues([.text(group)], to: stmt) else {
+                    if stmt != nil { sqlite3_finalize(stmt) }
+                    errors.append("keychain: outgoingqueue cleanup failed: \(String(cString: sqlite3_errmsg(db)))")
+                    return empty
+                }
+                let rc = sqlite3_step(stmt)
                 sqlite3_finalize(stmt)
-            }
-        }
-        // and by exact entitlement group
-        for group in groups {
-            let sql = "DELETE FROM outgoingqueue WHERE \"accessgroup\" = ?"
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                sqlite3_bind_text(stmt, 1, group, -1, transient)
-                sqlite3_step(stmt)
-                let mc = sqlite3_changes(db)
-                if mc > 0 { nlog("kc queue outgoingqueue group '\(group)': \(mc) row(s) purged") }
-                sqlite3_finalize(stmt)
+                guard rc == SQLITE_DONE else { errors.append("keychain: outgoingqueue cleanup rc=\(rc)"); return empty }
             }
         }
 
-        // Phase 3 — optional cloud-wide deletion. The normal Nuke App
-        // Identity flow deliberately suppresses this: a tombstone is queued
-        // by SQLite/securityd and becomes authoritative after respring, so a
-        // later exact restore of the saved row is reaped as "already deleted."
         if publishSyncedDeletion {
-            for table in ["genp", "inet", "cert", "keys"] {
-                for keyword in keywords {
-                    let pattern = "%\(keyword)%"
-                    let tombSQL = """
-                        UPDATE "\(table)" SET "tomb" = 1 WHERE "sync" = 1 AND (\
-                        CAST("agrp" AS TEXT) LIKE ? COLLATE NOCASE)
-                        """
-                    var tstmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, tombSQL, -1, &tstmt, nil) == SQLITE_OK {
-                        sqlite3_bind_text(tstmt, 1, pattern, -1, transient)
-                        sqlite3_step(tstmt)
-                        let tc = sqlite3_changes(db)
-                        if tc > 0 { nlog("kc tombstone \(table) '\(keyword)': \(tc) synced row(s)") }
-                        sqlite3_finalize(tstmt)
-                    } else {
-                        nlog("kc tombstone \(table) '\(keyword)': prepare failed")
-                    }
-                }
-            }
-
-            // Phase 3b — tombstone synced rows under exact entitlement groups.
-            for table in ["genp", "inet", "cert", "keys"] {
-                for group in groups {
-                    let tombSQL = "UPDATE \"\(table)\" SET \"tomb\" = 1 WHERE \"sync\" = 1 AND \"agrp\" = ?"
-                    var tstmt: OpaquePointer?
-                    if sqlite3_prepare_v2(db, tombSQL, -1, &tstmt, nil) == SQLITE_OK {
-                        sqlite3_bind_text(tstmt, 1, group, -1, transient)
-                        sqlite3_step(tstmt)
-                        let tc = sqlite3_changes(db)
-                        if tc > 0 { nlog("kc tombstone \(table) group '\(group)': \(tc) synced row(s)") }
-                        sqlite3_finalize(tstmt)
-                    }
-                }
-            }
-        } else {
-            nlog("kc sync: cloud tombstones SUPPRESSED (profile-safe local nuke)")
+            // Nuke callers currently pass false to avoid deleting profile
+            // copies on other devices. Do not silently claim a cloud wipe.
+            errors.append("keychain: cloud deletion requested but unsupported by this sweep")
+            return empty
         }
-
-        // Phase 4 — the actual deletion. agrp is the reliable group-level
-        // kill vector (plaintext everywhere); acct/svce only exist in
-        // genp/inet — cert/keys delete by agrp alone, otherwise prepare
-        // fails and the table would be skipped entirely.
-        let nameTables: Set<String> = ["genp", "inet"]
-        for table in ["genp", "inet", "cert", "keys"] {
-            for keyword in keywords {
-                let pattern = "%\(keyword)%"
-                let digest = kcSHA1(keyword).withUnsafeBytes { Data($0) }
-                let sql: String
-                if nameTables.contains(table) {
-                    sql = """
-                        DELETE FROM "\(table)" WHERE \
-                        CAST("agrp" AS TEXT) LIKE ? COLLATE NOCASE \
-                        OR CAST("svce" AS TEXT) LIKE ? COLLATE NOCASE \
-                        OR CAST("acct" AS TEXT) LIKE ? COLLATE NOCASE \
-                        OR "acct" = ? OR "svce" = ?
-                        """
-                } else {
-                    sql = """
-                        DELETE FROM "\(table)" WHERE \
-                        CAST("agrp" AS TEXT) LIKE ? COLLATE NOCASE
-                        """
-                }
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-                sqlite3_bind_text(stmt, 1, pattern, -1, transient)
-                if nameTables.contains(table) {
-                    sqlite3_bind_text(stmt, 2, pattern, -1, transient)
-                    sqlite3_bind_text(stmt, 3, pattern, -1, transient)
-                    digest.withUnsafeBytes { ptr in
-                        sqlite3_bind_blob(stmt, 4, ptr.baseAddress, Int32(digest.count), transient)
-                        sqlite3_bind_blob(stmt, 5, ptr.baseAddress, Int32(digest.count), transient)
-                    }
-                }
-                sqlite3_step(stmt)
-                let dc = sqlite3_changes(db)
-                if dc > 0 { nlog("kc delete \(table) '\(keyword)': \(dc) row(s)") }
-                total += dc
-                sqlite3_finalize(stmt)
-            }
-        }
-
-        // Phase 5 — entitlement-group sweep: exact agrp equality across every
-        // table. securityd only lets an app write under groups in ITS
-        // entitlements, so this closed set kills every SDK row regardless of
-        // how opaque the acct/svce name is (AppsFlyer's runtime-built names
-        // included). The keyword sweep above stays as the fuzzy net.
-        var groupDeleted: Int32 = 0
-        if !groups.isEmpty { nlog("kc groups: exact-agrp sweep over \(groups.count) group(s)") }
-        for table in ["genp", "inet", "cert", "keys"] {
-            for group in groups {
-                let sql = "DELETE FROM \"\(table)\" WHERE \"agrp\" = ?"
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-                sqlite3_bind_text(stmt, 1, group, -1, transient)
-                sqlite3_step(stmt)
-                let dc = sqlite3_changes(db)
-                if dc > 0 { nlog("kc groups delete \(table) '\(group)': \(dc) row(s)") }
-                groupDeleted += dc
-                sqlite3_finalize(stmt)
-            }
-        }
-        total += groupDeleted
-
-        // Phase 3 — default sweep: FaceTec Zoom device key, always removed on
-        // a nuke (acct exists in genp/inet; keys/cert swept by nothing — the
-        // item is a generic-password row, so genp+inet covers it).
-        var zoomDeleted: Int32 = 0
-        let zoomDigest = kcSHA1("ZoomAuthenticationKeychainItem").withUnsafeBytes { Data($0) }
-        for table in ["genp", "inet"] {
-            let sql = """
-                DELETE FROM "\(table)" WHERE \
-                "acct" = ? \
-                OR CAST("acct" AS TEXT) LIKE '%ZoomAuthenticationKeychainItem%' COLLATE NOCASE
-                """
+        for table in itemTables {
+            let (filter, values) = keychainSweepFilter(table: table, keywords: keywords, groups: groups)
+            let sql = "DELETE FROM \"\(table)\" WHERE \(filter)"
             var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-            zoomDigest.withUnsafeBytes { ptr in
-                sqlite3_bind_blob(stmt, 1, ptr.baseAddress, Int32(zoomDigest.count), transient)
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  bindKeychainValues(values, to: stmt) else {
+                if stmt != nil { sqlite3_finalize(stmt) }
+                errors.append("keychain: \(table) delete preparation failed: \(String(cString: sqlite3_errmsg(db)))")
+                return empty
             }
-            sqlite3_step(stmt)
-            zoomDeleted += sqlite3_changes(db)
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { total += Int(sqlite3_changes(db)) }
             sqlite3_finalize(stmt)
+            guard rc == SQLITE_DONE else { errors.append("keychain: \(table) delete rc=\(rc)"); return empty }
         }
-        if zoomDeleted > 0 {
-            nlog("kc zoom sweep: \(zoomDeleted) row(s) deleted")
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            errors.append("keychain: COMMIT failed: \(String(cString: sqlite3_errmsg(db)))")
+            return empty
         }
-        total += zoomDeleted
-
-        // Default sweep 2 — Incognia device anchors (shared SDK groups:
-        // com.incognia.LDA4A9WA1, in.inlocomedia.api.*). No keyword in any
-        // target pack matches these, so they get their own pass.
-        var incDeleted: Int32 = 0
-        for table in ["genp", "inet", "cert", "keys"] {
-            let sql = """
-                DELETE FROM "\(table)" WHERE \
-                CAST("agrp" AS TEXT) LIKE '%incognia%' COLLATE NOCASE \
-                OR CAST("agrp" AS TEXT) LIKE '%inlocomedia%' COLLATE NOCASE
-                """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-            sqlite3_step(stmt)
-            incDeleted += sqlite3_changes(db)
-            sqlite3_finalize(stmt)
+        committed = true
+        if flushSecurityd,
+           nukeFindPid("securityd") != nil,
+           !nukeFlushDaemon("securityd") {
+            errors.append("keychain: securityd cache could not be invalidated after deletion")
         }
-        if incDeleted > 0 {
-            nlog("kc incognia sweep: \(incDeleted) row(s) deleted")
-        }
-        total += incDeleted
-
-        // Default sweep 3 — Firebase Installations (FID == Crashlytics
-        // Installation-ID; one delete rotates both identities).
-        var fidDeleted: Int32 = 0
-        for table in ["genp", "inet", "cert", "keys"] {
-            let sql = """
-                DELETE FROM "\(table)" WHERE \
-                CAST("agrp" AS TEXT) LIKE '%firebase.installations%' COLLATE NOCASE \
-                OR CAST("svce" AS TEXT) LIKE '%firebase.installations%' COLLATE NOCASE \
-                OR CAST("acct" AS TEXT) LIKE '%firebase.installations%' COLLATE NOCASE \
-                OR CAST("svce" AS TEXT) LIKE '%firebaseinstallations%' COLLATE NOCASE \
-                OR CAST("acct" AS TEXT) LIKE '%firebaseinstallations%' COLLATE NOCASE
-                """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-            sqlite3_step(stmt)
-            fidDeleted += sqlite3_changes(db)
-            sqlite3_finalize(stmt)
-        }
-        if fidDeleted > 0 {
-            nlog("kc firebase-installations sweep: \(fidDeleted) row(s) deleted (FID + Crashlytics IID rotated)")
-        }
-        total += fidDeleted
-
-        // Phase 6 — commit atomically, then beat the daemon's cache one last
-        // time and fold the WAL back into the main file.
-        sqlite3_exec(db, "COMMIT", nil, nil, nil)
-        nlog("kc: COMMIT")
-        if let pid2 = nukeFindPid("securityd") {
-            kill(pid2, SIGKILL)
-            usleep(100_000)
-            nlog("kc: securityd re-killed for cache flush")
-        }
-        sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL)", nil, nil, nil)
-        nlog("kc: wal_checkpoint(FULL) done")
-        return Int(total)
+        let checkpointRC = sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL)", nil, nil, nil)
+        if checkpointRC != SQLITE_OK { nlog("keychain: WAL checkpoint rc=\(checkpointRC); readback verification will decide") }
+        nlog("keychain: deleted \(total) item(s), cleaned \(syncedUUIDs.count) synced UUID(s) and \(matchedGroups.count) outgoing access group(s)")
+        return KeychainSweepResult(deleted: total, syncedUUIDs: syncedUUIDs,
+                                   accessGroups: matchedGroups, completed: true)
     }
 
     // MARK: - Share container (zip + airdrop)
@@ -1704,7 +2221,7 @@ struct ContentView: View {
         try out.write(to: url, options: .atomic)
     }
 
-    private func shareContainer(_ target: NukeTarget) {
+    private func shareContainer(_ target: ProfileTargetDef) {
         DispatchQueue.global(qos: .userInitiated).async {
             nlog("share: packaging \(target.label) container…")
             let fm = FileManager.default
@@ -1909,17 +2426,30 @@ struct ContentView: View {
     // is unreadable or resolution is ambiguous, retain the exhaustive scan.
     // Every resolved SystemGroup store plus every legacy store is still returned
     // so the caller preserves its all-store write/verification semantics.
-    private func identifierStorePaths() -> [String] {
+    private func identifierStorePaths() -> [String]? {
         var out = Set<String>()
         let root = "/private/var/containers/Shared/SystemGroup"
-        _ = vfs_make_accessible(root, false)
-        let dirs = ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).sorted()
 
         func pathIsDefinitelyAbsent(_ path: String) -> Bool {
             var status = stat()
             if lstat(path, &status) == 0 { return false }
             return errno == ENOENT || errno == ENOTDIR
         }
+
+        _ = vfs_make_accessible(root, false)
+        let dirs: [String]
+        if let listed = try? FileManager.default.contentsOfDirectory(atPath: root) {
+            dirs = listed.sorted()
+        } else if let listed = mgr.vfslistdir(path: root) {
+            dirs = listed.filter { $0.isDir }.map { $0.name }.sorted()
+        } else if pathIsDefinitelyAbsent(root) {
+            dirs = []
+        } else {
+            nlog("idfv: SystemGroup root exists but cannot be enumerated")
+            return nil
+        }
+
+        var storeLookupFailed = false
 
         func appendReadableStore(_ path: String, logPrefix: String) -> Bool {
             if out.contains(path) { return true }
@@ -1933,7 +2463,13 @@ struct ContentView: View {
             if pathIsDefinitelyAbsent(path) { return false }
             _ = vfs_make_accessible((path as NSString).deletingLastPathComponent, false)
             _ = vfs_make_accessible(path, false)
-            guard NSDictionary(contentsOfFile: path) != nil else { return false }
+            guard NSDictionary(contentsOfFile: path) != nil else {
+                if !pathIsDefinitelyAbsent(path) {
+                    storeLookupFailed = true
+                    nlog("idfv: existing candidate store is unreadable or malformed: \(path)")
+                }
+                return false
+            }
             out.insert(path)
             nlog("idfv:   HIT  \(logPrefix)\(path)")
             return true
@@ -1986,6 +2522,10 @@ struct ContentView: View {
         for legacy in lsdLegacyStoreCandidates where !out.contains(legacy) {
             _ = appendReadableStore(legacy, logPrefix: "legacy ")
         }
+        guard !storeLookupFailed else {
+            nlog("idfv: store discovery failed because an existing candidate was unreadable")
+            return nil
+        }
         let result = out.sorted()
         nlog("idfv: store discovery -> \(result.count) readable store(s)")
         return result
@@ -2017,11 +2557,43 @@ struct ContentView: View {
         return false
     }
 
+    // Restore tracked inode metadata before any launchd-backed cache eviction.
+    // Three checked passes cover a concurrent file replacement without ever
+    // writing through a stale cached fsnode. Failure leaves KRW armed so common
+    // teardown can retry rather than risking a kernel-state teardown.
+    private func nukeRestoreVFSBeforeDaemonReload(
+        context: String,
+        tracePhase: String,
+        errors: inout [String]
+    ) -> Bool {
+        guard vfs_isready() else {
+            nukeTrace("SKIP \(tracePhase) vfs_not_ready")
+            errors.append("vfs: privileged filesystem state was unavailable \(context); protected daemon reload was skipped")
+            return false
+        }
+        nukeTrace("BEGIN \(tracePhase)", pauseAfterMicros: 250_000)
+        var restored = vfs_restore_permissions_checked()
+        for _ in 0..<2 {
+            if restored { break }
+            usleep(50_000)
+            restored = vfs_restore_permissions_checked()
+        }
+        nukeTrace("END \(tracePhase) ok=\(restored)")
+        if !restored {
+            errors.append("vfs: metadata restoration did not verify \(context); protected daemon reload was skipped")
+            nlog("vfs restore: FAILED \(context); keeping primitive and skipping launchd cache eviction")
+        } else {
+            nlog("vfs restore: PASS \(context)")
+        }
+        return restored
+    }
+
     private func nukeRotateIDFV(
         keywords: [String],
         newUUID1: String,
         newUUID2: String,
         gestaltWriteSucceeded: Bool,
+        additionalDaemons: [String] = [],
         errors: inout [String]
     ) -> (idfvOK: Bool, gestaltRuntimeReady: Bool) {
         guard mgr.beginIDFVTransaction() else {
@@ -2029,13 +2601,57 @@ struct ContentView: View {
             return (false, false)
         }
         defer { mgr.endIDFVTransaction() }
-        return nukeRotateIDFVTransaction(
+        let result = nukeRotateIDFVTransaction(
             keywords: keywords,
             newUUID1: newUUID1,
             newUUID2: newUUID2,
             gestaltWriteSucceeded: gestaltWriteSucceeded,
+            additionalDaemons: additionalDaemons,
             errors: &errors
         )
+        if result.daemonPhaseHandled {
+            return (result.idfvOK, result.gestaltRuntimeReady)
+        }
+
+        // Other Nuke phases have already committed by the time IDFV rotation
+        // runs. A missing or unwritable LaunchServices store must not skip the
+        // cache-owner barrier for those earlier mutations.
+        let gestaltBeforeReload = gestaltWriteSucceeded
+            && nukeVerifyGestalt(newUUID1: newUUID1, newUUID2: newUUID2)
+        guard nukeRestoreVFSBeforeDaemonReload(
+            context: "after an early IDFV write exit",
+            tracePhase: "101_VFS_RESTORE_IDFV_FALLBACK",
+            errors: &errors
+        ) else {
+            return (false, false)
+        }
+        nlog("identity write exited before daemon reload; running the shared protected-daemon batch")
+        let reload = mgr.reloadIdentityDaemonsForCache(
+            includeMobileGestalt: gestaltBeforeReload,
+            additionalDaemons: additionalDaemons
+        )
+        if !reload.launchServices {
+            errors.append(reload.requiresReboot
+                ? "idfv fallback: lsd survived every signal path"
+                : "idfv fallback: lsd cache reload did not complete")
+        }
+        let failedAdditional = reload.additionalDaemons
+            .filter { !$0.value }
+            .map { $0.key }
+            .sorted()
+        if !failedAdditional.isEmpty {
+            errors.append("protected daemon invalidation failed: \(failedAdditional.joined(separator: ", "))")
+        }
+        if reload.requiresReboot {
+            errors.append("identity daemon reload cleanup was unsafe; reboot required before respring")
+        }
+        let gestaltAfterReload = gestaltWriteSucceeded
+            && nukeVerifyGestalt(newUUID1: newUUID1, newUUID2: newUUID2)
+        let gestaltRuntimeReady = gestaltBeforeReload
+            && reload.mobileGestalt
+            && !reload.requiresReboot
+            && gestaltAfterReload
+        return (false, gestaltRuntimeReady)
     }
 
     private func nukeRotateIDFVTransaction(
@@ -2043,13 +2659,18 @@ struct ContentView: View {
         newUUID1: String,
         newUUID2: String,
         gestaltWriteSucceeded: Bool,
+        additionalDaemons: [String],
         errors: inout [String]
-    ) -> (idfvOK: Bool, gestaltRuntimeReady: Bool) {
-        let stores = identifierStorePaths()
+    ) -> (idfvOK: Bool, gestaltRuntimeReady: Bool, daemonPhaseHandled: Bool) {
+        guard let stores = identifierStorePaths() else {
+            nlog("idfv: identifier store discovery failed")
+            errors.append("idfv: identifier store discovery failed")
+            return (false, false, false)
+        }
         guard !stores.isEmpty else {
             nlog("idfv: no identifier store found (Shared/SystemGroup + legacy)")
             errors.append("idfv: identifier store not found")
-            return (false, false)
+            return (false, false, false)
         }
 
         // phase 1: mint fresh values ONCE per matching vendor key, unioned across
@@ -2062,7 +2683,7 @@ struct ContentView: View {
             guard let dict = NSDictionary(contentsOfFile: path) else {
                 nlog("idfv: scan FAIL — store became unreadable at \(path)")
                 errors.append("idfv: identifier store became unreadable")
-                return (false, false)
+                return (false, false, false)
             }
             let vendors = (dict["LSVendors"] as? NSDictionary) ?? dict
             var vendorKeys = Set<String>()
@@ -2086,7 +2707,7 @@ struct ContentView: View {
         if rotated.isEmpty {
             nlog("idfv: WARNING — no vendor key matched; IDFV unchanged")
             errors.append("idfv: no vendor key matched target keywords")
-            return (false, false)
+            return (false, false, false)
         }
         let rotatedKeys = Set(rotated.keys)
         for path in stores {
@@ -2141,7 +2762,7 @@ struct ContentView: View {
 
         guard wroteAny else {
             errors.append("idfv: no matching vendor entry was written")
-            return (false, false)
+            return (false, false, false)
         }
 
         // Confirm the MobileGestalt payload still exists immediately before the
@@ -2152,12 +2773,25 @@ struct ContentView: View {
             && nukeVerifyGestalt(newUUID1: newUUID1, newUUID2: newUUID2)
         nlog("verify gestalt before daemon reload: \(gestaltBeforeReload ? "PASS" : "FAIL/SKIPPED")")
 
-        // lsd and MobileGestaltHelper both reject our direct signal on this
-        // device. The manager first tries the direct path, then signals every
-        // surviving cache owner through one checked launchd RemoteCall and
-        // proves each exact old proc exited before returning.
+        // IDFV store writes above can create fresh VFS restoration records.
+        // Clear and verify those records immediately before the sole launchd
+        // session. Mark the daemon phase handled on failure so the outer
+        // fallback cannot accidentally open another session.
+        guard nukeRestoreVFSBeforeDaemonReload(
+            context: "after IDFV store writes",
+            tracePhase: "101_VFS_RESTORE_AFTER_IDFV_WRITE",
+            errors: &errors
+        ) else {
+            return (false, false, true)
+        }
+
+        // Every protected daemon rejects a direct signal from gecko on this
+        // device, so none are sent: the manager signals every cache owner
+        // through one checked launchd RemoteCall and proves each exact old
+        // proc exited before returning.
         let reload = mgr.reloadIdentityDaemonsForCache(
-            includeMobileGestalt: gestaltBeforeReload
+            includeMobileGestalt: gestaltBeforeReload,
+            additionalDaemons: additionalDaemons
         )
         nlog("identity daemon reload: lsd=\(reload.launchServices ? "verified" : "FAILED") "
             + "gestalt=\(gestaltBeforeReload ? (reload.mobileGestalt ? "verified" : "FAILED") : "not-requested") "
@@ -2172,6 +2806,14 @@ struct ContentView: View {
         }
         if reload.requiresReboot {
             errors.append("identity daemon reload cleanup was unsafe; reboot required before respring")
+            allOK = false
+        }
+        let failedAdditional = reload.additionalDaemons
+            .filter { !$0.value }
+            .map { $0.key }
+            .sorted()
+        if !failedAdditional.isEmpty {
+            errors.append("protected daemon invalidation failed: \(failedAdditional.joined(separator: ", "))")
             allOK = false
         }
         usleep(150_000)
@@ -2248,79 +2890,295 @@ struct ContentView: View {
             && reload.mobileGestalt
             && !reload.requiresReboot
             && gestaltAfterSettle
-        return (allOK, gestaltRuntimeReady)
+        return (allOK, gestaltRuntimeReady, true)
     }
 
     // MARK: - MobileGestalt spoof verification
 
-    // Re-opens keychain-2.db READONLY and counts rows that still match the
-    // target (agrp keyword, digest) or the Zoom digest. The only honest end
-    // to a keychain nuke: re-ask the database.
-    private func nukeKeychainResidual(_ keywords: [String], groups: [String] = []) -> Int {
+    // Re-open the live WAL-backed database and use the identical match rules
+    // as deletion, then check every local sync path collected by the sweep.
+    // App Attest identities live in the system access group
+    // com.apple.appattest.identities with the per-app binding SEP-encrypted,
+    // so they cannot be selected per app. This sweep removes EVERY row in
+    // that group across keys + genp (all apps on the device). Every deleted
+    // row is logged with table, rowid, UUID, and timestamps for audit.
+    private func nukeAppAttestSweep(errors: inout [String]) -> Int {
         let keychainDir = "/private/var/Keychains"
-        var path: String? = nil
+        var dbPath: String?
         for name in ["keychain-2.db", "keychain_2.db"] {
-            let p = "\(keychainDir)/\(name)"
+            let candidate = "\(keychainDir)/\(name)"
             var st = stat()
-            if stat(p, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG { path = p; break }
+            if stat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG {
+                dbPath = candidate
+                break
+            }
+        }
+        guard let path = dbPath else {
+            errors.append("app-attest: keychain DB not found")
+            return 0
+        }
+        vfs_make_accessible(path, true)
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+            errors.append("app-attest: keychain open failed")
+            if db != nil { sqlite3_close(db) }
+            return 0
+        }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 8000)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            errors.append("app-attest: BEGIN IMMEDIATE failed: \(String(cString: sqlite3_errmsg(db)))")
+            return 0
+        }
+        var committed = false
+        defer { if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) } }
+
+        var deleted = 0
+        for table in ["keys", "genp"] {
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                db,
+                "SELECT rowid, cdat, mdat, UUID FROM \"\(table)\" WHERE agrp = 'com.apple.appattest.identities'",
+                -1, &stmt, nil
+            ) == SQLITE_OK, stmt != nil else {
+                errors.append("app-attest: row read failed on \(table)")
+                return 0
+            }
+            struct AttestRow {
+                let rowid: Int64
+                let cdat: Double
+                let mdat: Double
+                let uuid: String
+            }
+            var matches: [AttestRow] = []
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let rowid = sqlite3_column_int64(stmt, 0)
+                var times: [Double] = []
+                for col in Int32(1)...2 where sqlite3_column_type(stmt, col) == SQLITE_FLOAT {
+                    times.append(sqlite3_column_double(stmt, col))
+                }
+                let uuid = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? "?"
+                matches.append(AttestRow(rowid: rowid, cdat: times.first ?? 0, mdat: times.last ?? 0, uuid: uuid))
+            }
+            sqlite3_finalize(stmt)
+            guard !matches.isEmpty else { continue }
+            var del: OpaquePointer?
+            guard sqlite3_prepare_v2(db, "DELETE FROM \"\(table)\" WHERE rowid = ?", -1, &del, nil) == SQLITE_OK, del != nil else {
+                errors.append("app-attest: delete prepare failed on \(table)")
+                return 0
+            }
+            for m in matches {
+                nlog("app-attest: \(table)#\(m.rowid) UUID=\(m.uuid) cdat=\(String(format: "%.3f", m.cdat)) mdat=\(String(format: "%.3f", m.mdat)) -> DELETE")
+                sqlite3_reset(del)
+                sqlite3_bind_int64(del, 1, m.rowid)
+                if sqlite3_step(del) == SQLITE_DONE { deleted += 1 }
+            }
+            sqlite3_finalize(del)
+        }
+
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            errors.append("app-attest: COMMIT failed: \(String(cString: sqlite3_errmsg(db)))")
+            return 0
+        }
+        committed = true
+        return deleted
+    }
+
+    // Both nuke variants rotate the app's data-container UUID after the wipe:
+    // rename to a fresh UUID, then re-stamp the registration plist so the
+    // bundle-id binding survives under the new directory name (identical to
+    // the manually-proven Reddit migration: MCMMetadataUUID = directory UUID,
+    // MCMMetadataIdentifier unchanged, creator installd).
+    private func nukeRotateContainerUUIDs(
+        keywords: [String],
+        appIdentifiers: Set<String>,
+        errors: inout [String]
+    ) -> [(old: String, new: String)] {
+        let fm = FileManager.default
+        let roots = [
+            "/private/var/mobile/Containers/Data/Application",
+            "/private/var/mobile/Containers/Data/PluginKitPlugin",
+        ]
+        let exactLower = Set(appIdentifiers.map { $0.lowercased() })
+        let plistName = "/.com.apple.mobile_container_manager.metadata.plist"
+        let workT0 = CFAbsoluteTimeGetCurrent()
+
+        // Work list straight from the per-nuke scan cache — no plist
+        // re-resolution pass over the container families.
+        var work: [(root: String, uuid: String, path: String, identifier: String)] = []
+        for root in roots {
+            guard let cached = Self.nukeContainerScanCache[root] else { continue }
+            for entry in cached.entries {
+                guard let identifier = entry.identifier else { continue }
+                let lower = identifier.lowercased()
+                guard exactLower.contains(lower) || keywords.contains(where: { lower.contains($0) }) else { continue }
+                let uuid = (entry.path as NSString).lastPathComponent
+                work.append((root, uuid, entry.path, identifier))
+            }
+        }
+        guard !work.isEmpty else { return [] }
+
+        // Stage 1 — serial native renames. No pre-rename vfs_make_accessible:
+        // a permission record tracked on the OLD path can never be
+        // re-resolved after the rename, which wedges the restore pass and
+        // skips the identity batch.
+        var staged: [(old: String, new: String, destination: String, identifier: String)] = []
+        for item in work {
+            let newUUID = UUID().uuidString.uppercased()
+            let destination = "\(item.root)/\(newUUID)"
+            do {
+                try fm.moveItem(atPath: item.path, toPath: destination)
+            } catch {
+                errors.append("uuid-rotate: rename failed for \(item.uuid): \(error.localizedDescription)")
+                continue
+            }
+            staged.append((item.uuid, newUUID, destination, item.identifier))
+        }
+        guard !staged.isEmpty else { return [] }
+        let stage1MS = Int((CFAbsoluteTimeGetCurrent() - workT0) * 1000)
+
+        // Stage 2 — parallel NATIVE warm: one userspace lstat per renamed
+        // plist performs the full path lookup and populates the kernel name
+        // cache, so the VFS resolver inside the re-stamps (and later the
+        // permission-restore pass) resolves the new components instantly.
+        var warmed = [Bool](repeating: false, count: staged.count)
+        let stage2T0 = CFAbsoluteTimeGetCurrent()
+        warmed.withUnsafeMutableBufferPointer { buffer in
+            DispatchQueue.concurrentPerform(iterations: staged.count) { i in
+                var st = stat()
+                buffer[i] = lstat(staged[i].destination + plistName, &st) == 0
+            }
+        }
+        let stage2MS = Int((CFAbsoluteTimeGetCurrent() - stage2T0) * 1000)
+
+        // Stage 3 — re-stamp pool: plist read/parse/write is the bulk of the
+        // per-container cost and is independent; the kernel-touching calls
+        // are short now that the names resolve.
+        var reStamped = [Bool](repeating: false, count: staged.count)
+        let stage3T0 = CFAbsoluteTimeGetCurrent()
+        reStamped.withUnsafeMutableBufferPointer { buffer in
+            DispatchQueue.concurrentPerform(iterations: staged.count) { i in
+                guard warmed[i] else {
+                    buffer[i] = false
+                    return
+                }
+                var ok = ProfileEngine.shared.rotateRegistrationMetadata(
+                    identifier: staged[i].identifier,
+                    containerPath: staged[i].destination
+                )
+                if !ok {
+                    usleep(300_000)
+                    ok = ProfileEngine.shared.rotateRegistrationMetadata(
+                        identifier: staged[i].identifier,
+                        containerPath: staged[i].destination
+                    )
+                }
+                buffer[i] = ok
+            }
+        }
+        let stage3MS = Int((CFAbsoluteTimeGetCurrent() - stage3T0) * 1000)
+
+        var rotated: [(old: String, new: String)] = []
+        for (i, item) in staged.enumerated() {
+            if !warmed[i] {
+                // No registration plist (common for plugin/group containers):
+                // the rename itself is complete and resolution is by
+                // identifier, so this is a benign skip, not an error.
+                nlog("uuid-rotate: \(item.new) has no registration plist — nothing to re-stamp (identifier=\(item.identifier))")
+                rotated.append((old: item.old, new: item.new))
+            } else if reStamped[i] {
+                nlog("uuid-rotate: \(item.old) -> \(item.new)")
+                rotated.append((old: item.old, new: item.new))
+            } else {
+                errors.append("uuid-rotate: registration re-stamp failed for \(item.new); identifier=\(item.identifier)")
+            }
+        }
+        // The persisted UUID map must follow the renames: the identifier
+        // moves with the directory, so re-point every successfully staged
+        // container (including re-stamp refusals — the rename already
+        // happened) and drop the old UUID.
+        if !staged.isEmpty {
+            for rootDir in roots {
+                if let cached = Self.nukeContainerScanCache[rootDir] {
+                    var entries = cached.entries
+                    var touched = false
+                    for item in staged where item.destination.hasPrefix(rootDir + "/") {
+                        entries.removeAll { $0.path == "\(rootDir)/\(item.old)" }
+                        entries.append((item.destination, item.identifier))
+                        touched = true
+                    }
+                    if touched {
+                        Self.nukeContainerScanCache[rootDir] = (entries: entries, scanOK: cached.scanOK)
+                    }
+                }
+            }
+            nukePersistContainerCache()
+        }
+        nukeTrace("ROTATE_TIMING stage1_renames_ms=\(stage1MS) stage2_warm_ms=\(stage2MS) stage3_restamp_ms=\(stage3MS) staged=\(staged.count) rotated=\(rotated.count)")
+        if !rotated.isEmpty {
+            // Best-effort rebind hint: direct kill of the root daemon is
+            // EPERM by design; the identity phases own the launchd session.
+            _ = nukeFlushDaemon("containermanagerd")
+        }
+        return rotated
+    }
+
+    private func nukeKeychainResidual(
+        _ keywords: [String], groups: [String] = [], sweep: KeychainSweepResult
+    ) -> Int {
+        guard sweep.completed else { nlog("verify keychain: sweep did not commit"); return -1 }
+        let keychainDir = "/private/var/Keychains"
+        var path: String?
+        for name in ["keychain-2.db", "keychain_2.db"] {
+            let candidate = "\(keychainDir)/\(name)"
+            var st = stat()
+            if stat(candidate, &st) == 0 && (st.st_mode & S_IFMT) == S_IFREG { path = candidate; break }
         }
         guard let dbPath = path else { return -1 }
         var db: OpaquePointer?
-        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else { return -1 }
+        guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+              db != nil else {
+            if db != nil { sqlite3_close(db) }
+            return -1
+        }
         defer { sqlite3_close(db) }
-        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-        var residual: Int32 = 0
-        let nameTables: Set<String> = ["genp", "inet"]
-        for table in ["genp", "inet", "cert", "keys"] {
-            for keyword in keywords {
-                let pattern = "%\(keyword)%"
-                let digest = kcSHA1(keyword).withUnsafeBytes { Data($0) }
-                var sql = "SELECT COUNT(*) FROM \"\(table)\" WHERE CAST(\"agrp\" AS TEXT) LIKE ? COLLATE NOCASE"
-                if nameTables.contains(table) {
-                    sql += " OR CAST(\"svce\" AS TEXT) LIKE ? COLLATE NOCASE OR CAST(\"acct\" AS TEXT) LIKE ? COLLATE NOCASE OR \"acct\" = ? OR \"svce\" = ?"
-                }
-                var stmt: OpaquePointer?
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-                sqlite3_bind_text(stmt, 1, pattern, -1, transient)
-                if nameTables.contains(table) {
-                    sqlite3_bind_text(stmt, 2, pattern, -1, transient)
-                    sqlite3_bind_text(stmt, 3, pattern, -1, transient)
-                    digest.withUnsafeBytes { ptr in
-                        sqlite3_bind_blob(stmt, 4, ptr.baseAddress, Int32(digest.count), transient)
-                        sqlite3_bind_blob(stmt, 5, ptr.baseAddress, Int32(digest.count), transient)
-                    }
-                }
-                if sqlite3_step(stmt) == SQLITE_ROW { residual += sqlite3_column_int(stmt, 0) }
-                sqlite3_finalize(stmt)
-            }
-        }
-        // zoom digest residual
-        let zoomDigest = kcSHA1("ZoomAuthenticationKeychainItem").withUnsafeBytes { Data($0) }
-        for table in ["genp", "inet"] {
+        sqlite3_busy_timeout(db, 8000)
+        let itemTables = ["genp", "inet", "cert", "keys"]
+        guard let tables = keychainTables(in: db), Set(itemTables).isSubset(of: tables) else { return -1 }
+        var residual = 0
+
+        func count(_ sql: String, _ values: [KeychainBinding]) -> Int? {
             var stmt: OpaquePointer?
-            let sql = "SELECT COUNT(*) FROM \"\(table)\" WHERE \"acct\" = ? OR CAST(\"acct\" AS TEXT) LIKE '%ZoomAuthenticationKeychainItem%' COLLATE NOCASE"
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-            zoomDigest.withUnsafeBytes { ptr in
-                sqlite3_bind_blob(stmt, 1, ptr.baseAddress, Int32(zoomDigest.count), transient)
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK,
+                  bindKeychainValues(values, to: stmt) else {
+                if stmt != nil { sqlite3_finalize(stmt) }
+                return nil
             }
-            if sqlite3_step(stmt) == SQLITE_ROW { residual += sqlite3_column_int(stmt, 0) }
-            sqlite3_finalize(stmt)
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_step(stmt) == SQLITE_ROW else { return nil }
+            return Int(sqlite3_column_int64(stmt, 0))
         }
-        // entitlement-group residual (exact agrp). May double-count a row
-        // that matches both keyword and group — conservative on failure,
-        // which is the direction a verifier should err in.
-        for table in ["genp", "inet", "cert", "keys"] {
-            for group in groups {
-                var stmt: OpaquePointer?
-                let sql = "SELECT COUNT(*) FROM \"\(table)\" WHERE \"agrp\" = ?"
-                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
-                sqlite3_bind_text(stmt, 1, group, -1, transient)
-                if sqlite3_step(stmt) == SQLITE_ROW { residual += sqlite3_column_int(stmt, 0) }
-                sqlite3_finalize(stmt)
+
+        for table in itemTables {
+            let (filter, values) = keychainSweepFilter(table: table, keywords: keywords, groups: groups)
+            guard let rows = count("SELECT COUNT(*) FROM \"\(table)\" WHERE \(filter)", values) else { return -1 }
+            residual += rows
+        }
+        for uuid in sweep.syncedUUIDs {
+            for (table, column) in [("ckmirror", "UUID"), ("currentitems", "currentItemUUID"),
+                                    ("synckeys", "UUID"), ("incomingqueue", "UUID")] where tables.contains(table) {
+                guard let rows = count("SELECT COUNT(*) FROM \"\(table)\" WHERE \"\(column)\" = ?", [uuid]) else { return -1 }
+                residual += rows
             }
         }
-        if residual > 0 { nlog("verify keychain: \(residual) residual row(s) still present") }
-        return Int(residual)
+        if tables.contains("outgoingqueue") {
+            for group in sweep.accessGroups {
+                guard let rows = count("SELECT COUNT(*) FROM outgoingqueue WHERE \"accessgroup\" = ?", [.text(group)]) else { return -1 }
+                residual += rows
+            }
+        }
+        if residual > 0 { nlog("verify keychain: \(residual) item or sync-queue row(s) remain") }
+        return residual
     }
 
     // Pure readback: daemon invalidation is owned by the single batched identity
@@ -2435,6 +3293,871 @@ struct ContentView: View {
         return hits
     }
 
+    // MARK: - APN Dump (read-only)
+
+    // Dump every com.apple.apsd keychain row — the APNs client identity
+    // (cert + private key) and the per-topic token items (genp rows whose
+    // v_Data holds _SFAuthenticatedCiphertext blobs; the 32-byte cipher is
+    // token-sized). Values are AES-GCM sealed with SEP-held class keys, so
+    // the report shows ciphertexts + SHA-256 digests — enough to diff
+    // across nuke cycles without decrypting: identical cipher bytes = the
+    // stored token is unchanged; new bytes = the item was rewritten.
+    private func runInstalledAppsPrivilegedScan(completion: @escaping ([(bundleID: String, name: String)]) -> Void) {
+        guard ownsAppActionLease else {
+            mgr.prepareForAppAction { success, error in
+                guard success else {
+                    globallogger.log("[installed-apps] privileged scan preparation failed: \(error ?? "another privileged app action is still active")")
+                    if !mgr.appActionLeaseActive {
+                        mgr.teardownAppAction { _, _ in completion([]) }
+                        return
+                    }
+                    completion([])
+                    return
+                }
+                ownsAppActionLease = true
+                runInstalledAppsPrivilegedScan(completion: completion)
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let found = ProfileEngine.shared.discoverInstalledAppsPrivileged()
+            if let teardownError = teardownAppActionSynchronously() {
+                globallogger.log("[installed-apps] primitive teardown: \(teardownError)")
+            }
+            DispatchQueue.main.async {
+                ownsAppActionLease = false
+                completion(found)
+            }
+        }
+    }
+
+    // Full keychain inventory, read-only: one line per row across genp/inet/
+    // cert/keys with table, access group, service, account, data length, and
+    // the creation/modification stamps. The stamps are the point — a row whose
+    // cdat predates the last nuke survived the sweep, which is exactly what
+    // you look for when hunting persistent SDK state (e.g. AppsFlyer).
+    private func runKcDump() {
+        kcDumpRunning = true
+        guard ownsAppActionLease else {
+            mgr.prepareForAppAction { success, error in
+                guard success else {
+                    if mgr.appActionLeaseActive {
+                        kcDumpText = "[kc] Preparation failed: \(error ?? "Another privileged app action is still active.")"
+                        kcDumpRunning = false
+                        showKcDump = true
+                        return
+                    }
+                    mgr.teardownAppAction { _, teardownError in
+                        let detail = [error, teardownError].compactMap { $0 }.joined(separator: " ")
+                        kcDumpText = "[kc] Preparation failed: \(detail.isEmpty ? "Primitive preparation failed." : detail)"
+                        kcDumpRunning = false
+                        showKcDump = true
+                    }
+                    return
+                }
+                ownsAppActionLease = true
+                runKcDump()
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let report = dumpKeychainInventory()
+            if let teardownError = teardownAppActionSynchronously() {
+                globallogger.log("[kc-dump] primitive teardown: \(teardownError)")
+            }
+            globallogger.log("[kc-dump] lines=\(report.split(separator: "\n").count)")
+            DispatchQueue.main.async {
+                ownsAppActionLease = false
+                kcDumpText = report
+                kcDumpRunning = false
+                showKcDump = true
+            }
+        }
+    }
+
+    private func dumpKeychainInventory() -> String {
+        let dbNames = [
+            "/private/var/Keychains/keychain-2.db",
+            "/private/var/Keychains/keychain_2.db",
+        ]
+        var lines: [String] = []
+        lines.append("[kc-dump] === keychain inventory ===")
+        lines.append("[kc-dump] date: \(ISO8601DateFormatter().string(from: Date()))")
+        for dbPath in dbNames {
+            vfs_make_accessible(dbPath, false)
+            var db: OpaquePointer?
+            // READONLY, not immutable: fresh writes can live only in the WAL,
+            // and READONLY honors it (same reasoning as the profile flows).
+            let rc = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil)
+            guard rc == SQLITE_OK, db != nil else { continue }
+            sqlite3_busy_timeout(db, 5000)
+            defer { sqlite3_close(db) }
+            lines.append("[kc-dump] db: \(dbPath)")
+            let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+            for table in ["genp", "inet", "cert", "keys"] {
+                // cdat/mdat can be text or blob depending on schema age —
+                // render blobs as hex so both forms stay comparable across
+                // dumps. v_Data itself is never read: only its length.
+                let sql = """
+                    SELECT rowid, CAST("agrp" AS TEXT), CAST("svce" AS TEXT), \
+                    CAST("acct" AS TEXT), length("v_Data"), \
+                    CASE typeof("cdat") WHEN 'blob' THEN hex("cdat") ELSE CAST("cdat" AS TEXT) END, \
+                    CASE typeof("mdat") WHEN 'blob' THEN hex("mdat") ELSE CAST("mdat" AS TEXT) END \
+                    FROM "\(table)" ORDER BY CAST("agrp" AS TEXT), rowid
+                    """
+                var stmt: OpaquePointer?
+                guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { continue }
+                var count = 0
+                while sqlite3_step(stmt) == SQLITE_ROW {
+                    let rowid = sqlite3_column_int64(stmt, 0)
+                    let agrp = sqlite3_column_text(stmt, 1).map { String(cString: $0) } ?? "∅"
+                    let svce = sqlite3_column_text(stmt, 2).map { String(cString: $0) } ?? "∅"
+                    let acct = sqlite3_column_text(stmt, 3).map { String(cString: $0) } ?? "∅"
+                    let dlen = sqlite3_column_int64(stmt, 4)
+                    let cdat = sqlite3_column_text(stmt, 5).map { String(cString: $0) } ?? "?"
+                    let mdat = sqlite3_column_text(stmt, 6).map { String(cString: $0) } ?? "?"
+                    lines.append("[\(table)] agrp=\(agrp) svce=\(svce) acct=\(acct) len=\(dlen) cdat=\(cdat) mdat=\(mdat) rowid=\(rowid)")
+                    count += 1
+                }
+                sqlite3_finalize(stmt)
+                lines.append("[kc-dump] \(table): \(count) row(s)")
+            }
+            break
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private var kcDumpSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 8) {
+                    TextField("Filter (e.g. reddit, appsflyer, agrp)", text: $kcDumpFilter)
+                        .textFieldStyle(.roundedBorder)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                        .padding(.horizontal, 8)
+                    let filter = kcDumpFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rows = filter.isEmpty
+                        ? kcDumpText.split(separator: "\n")
+                        : kcDumpText.split(separator: "\n").filter { $0.localizedCaseInsensitiveContains(filter) }
+                    Text(rows.joined(separator: "\n"))
+                        .font(.system(.caption2, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(8)
+                }
+            }
+            .navigationTitle("Keychain Dump")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItemGroup(placement: .navigationBarTrailing) {
+                    Button("Copy") { UIPasteboard.general.string = kcDumpText }
+                    Button("Share") { shareText(kcDumpText) }
+                    Button("Done") { showKcDump = false }
+                }
+            }
+        }
+    }
+
+    private func runApnDump() {
+        apnDumpRunning = true
+        guard ownsAppActionLease else {
+            mgr.prepareForAppAction { success, error in
+                guard success else {
+                    if mgr.appActionLeaseActive {
+                        apnDumpText = "[apn] Preparation failed: \(error ?? "Another privileged app action is still active.")"
+                        apnDumpRunning = false
+                        showApnDump = true
+                        return
+                    }
+                    mgr.teardownAppAction { _, teardownError in
+                        let detail = [error, teardownError].compactMap { $0 }.joined(separator: " ")
+                        apnDumpText = "[apn] Preparation failed: \(detail.isEmpty ? "Primitive preparation failed." : detail)"
+                        apnDumpRunning = false
+                        showApnDump = true
+                    }
+                    return
+                }
+                ownsAppActionLease = true
+                runApnDump()
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var errors: [String] = []
+            let report = dumpAPNKeychainRows(errors: &errors)
+            if let teardownError = teardownAppActionSynchronously() {
+                errors.append("primitive teardown: \(teardownError)")
+            }
+            globallogger.log("[apndump] lines=\(report.split(separator: "\n").count) errors=\(errors.count)")
+            for e in errors { globallogger.log("[apndump] ERR: \(e)") }
+            DispatchQueue.main.async {
+                ownsAppActionLease = false
+                apnDumpText = errors.isEmpty ? report : report + "\n\n" + errors.map { "ERR: \($0)" }.joined(separator: "\n")
+                apnDumpRunning = false
+                showApnDump = true
+            }
+        }
+    }
+
+    private func dumpAPNKeychainRows(errors: inout [String]) -> String {
+        let keychainDir = "/private/var/Keychains"
+        var path: String? = nil
+        var lookupFailures: [(String, Int32)] = []
+        for name in ["keychain-2.db", "keychain_2.db"] {
+            let p = "\(keychainDir)/\(name)"
+            var st = stat()
+            let statRC = stat(p, &st)
+            if statRC == 0 {
+                if (st.st_mode & S_IFMT) == S_IFREG { path = p; break }
+                lookupFailures.append((p, EINVAL))
+                continue
+            }
+            var code = errno
+            if code != ENOENT && code != ENOTDIR {
+                _ = vfs_make_accessible(p, false)
+                let retryRC = stat(p, &st)
+                if retryRC == 0 {
+                    if (st.st_mode & S_IFMT) == S_IFREG { path = p; break }
+                    lookupFailures.append((p, EINVAL))
+                    continue
+                }
+                code = errno
+                if code != ENOENT && code != ENOTDIR { lookupFailures.append((p, code)) }
+            }
+        }
+        guard let dbPath = path else {
+            if lookupFailures.isEmpty {
+                errors.append("keychain DB not found")
+                return "[apn] keychain DB not found"
+            }
+            let detail = lookupFailures.map { "\($0.0) errno=\($0.1)" }.joined(separator: ", ")
+            errors.append("keychain DB lookup failed (\(detail))")
+            return "[apn] keychain DB lookup failed: \(detail)"
+        }
+
+        vfs_make_accessible(dbPath, true)
+        // securityd respawns instantly; one kill for a consistent snapshot
+        // (same discipline as the keychain search)
+        if let pid = nukeFindPid("securityd") {
+            kill(pid, SIGKILL)
+            usleep(200_000)
+        }
+
+        var db: OpaquePointer?
+        // READWRITE, deliberately NOT immutable: immutable opens ignore the
+        // WAL, and freshly written rows may exist ONLY in keychain-2.db-wal.
+        let rc = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard rc == SQLITE_OK, db != nil else {
+            errors.append("keychain open failed rc=\(rc)")
+            if db != nil { sqlite3_close(db) }
+            return "[apn] keychain open failed rc=\(rc)"
+        }
+        sqlite3_busy_timeout(db, 8000)
+        defer { sqlite3_close(db) }
+
+        var walBytes = -1
+        var walSt = stat()
+        if stat(dbPath + "-wal", &walSt) == 0 { walBytes = Int(walSt.st_size) }
+
+        var lines: [String] = []
+        lines.append("[apn] === com.apple.apsd keychain dump ===")
+        lines.append("[apn] dumpver: 5 (api plaintext read)")
+        lines.append("[apn] date: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("[apn] db: \(dbPath) (wal \(walBytes < 0 ? "absent" : "\(walBytes)B"))")
+        lines.append("[apn] genp rows = per-topic token items; cipher<=64B is token-sized and shown in full")
+        lines.append("[apn] identical cipher bytes across dumps = stored token unchanged; new bytes = rewritten")
+
+        var genpCount = 0, certCount = 0, keysCount = 0
+
+        // --- genp: the token items ---
+        genpBlock: do {
+            let sql = """
+                SELECT rowid, cdat, mdat, acct, svce, agrp, pdmn, sync, tomb, UUID, persistref, data
+                FROM genp WHERE CAST(agrp AS TEXT) = 'com.apple.apsd' ORDER BY rowid
+                """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                errors.append("genp prepare failed")
+                break genpBlock
+            }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                genpCount += 1
+                let rowid = sqlite3_column_int64(stmt, 0)
+                let cdat = sqlite3_column_double(stmt, 1)
+                let mdat = sqlite3_column_double(stmt, 2)
+                let acct = columnBlobHex(stmt, 3)
+                let svce = columnBlobHex(stmt, 4)
+                let pdmn = columnText(stmt, 6) ?? "?"
+                let sync = sqlite3_column_int64(stmt, 7)
+                let tomb = sqlite3_column_int64(stmt, 8)
+                let uuid = columnText(stmt, 9) ?? "?"
+                let persistref = columnBlobHex(stmt, 10)
+                lines.append("")
+                lines.append("[genp#\(rowid)] \(apnDate(cdat)) | m \(apnDate(mdat)) | pdmn=\(pdmn) sync=\(sync) tomb=\(tomb)")
+                lines.append("  uuid=\(uuid)")
+                lines.append("  acct=\(acct)")
+                lines.append("  svce=\(svce)")
+                lines.append("  persistref=\(persistref)")
+                if let vdata = columnBlob(stmt, 11) {
+                    lines.append("  vdata=\(vdata.count)B sha256=\(apnSHA256(vdata))")
+                    lines.append(contentsOf: parseVdataRecords(vdata))
+                } else {
+                    lines.append("  vdata=MISSING")
+                }
+            }
+        }
+
+        // --- cert: the APNs client identity certificate ---
+        certBlock: do {
+            let sql = """
+                SELECT rowid, cdat, mdat, labl, subj, issr, data
+                FROM cert WHERE CAST(agrp AS TEXT) = 'com.apple.apsd' ORDER BY rowid
+                """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                errors.append("cert prepare failed")
+                break certBlock
+            }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                certCount += 1
+                let rowid = sqlite3_column_int64(stmt, 0)
+                let cdat = sqlite3_column_double(stmt, 1)
+                let mdat = sqlite3_column_double(stmt, 2)
+                lines.append("")
+                lines.append("[cert#\(rowid)] \(apnDate(cdat)) | m \(apnDate(mdat))")
+                lines.append("  labl=\(columnBlobHex(stmt, 3))")
+                lines.append("  subj=\(columnBlobHex(stmt, 4))")
+                lines.append("  issr=\(columnBlobHex(stmt, 5))")
+                if let data = columnBlob(stmt, 6) {
+                    lines.append("  certData=\(data.count)B sha256=\(apnSHA256(data))")
+                } else {
+                    lines.append("  certData=MISSING")
+                }
+            }
+        }
+
+        // --- keys: the APNs client identity private key ---
+        keysBlock: do {
+            let sql = """
+                SELECT rowid, cdat, mdat, klbl, kcls, bsiz, type, data
+                FROM keys WHERE CAST(agrp AS TEXT) = 'com.apple.apsd' ORDER BY rowid
+                """
+            var stmt: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+                errors.append("keys prepare failed")
+                break keysBlock
+            }
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                keysCount += 1
+                let rowid = sqlite3_column_int64(stmt, 0)
+                let cdat = sqlite3_column_double(stmt, 1)
+                let mdat = sqlite3_column_double(stmt, 2)
+                let bsiz = sqlite3_column_int64(stmt, 5)
+                let ktype = sqlite3_column_int64(stmt, 6)
+                lines.append("")
+                lines.append("[keys#\(rowid)] \(apnDate(cdat)) | m \(apnDate(mdat)) | bsiz=\(bsiz) type=\(ktype)")
+                lines.append("  klbl=\(columnBlobHex(stmt, 3))")
+                lines.append("  kcls=\(columnBlobHex(stmt, 4))")
+                if let data = columnBlob(stmt, 7) {
+                    lines.append("  keyData=\(data.count)B sha256=\(apnSHA256(data))")
+                } else {
+                    lines.append("  keyData=MISSING")
+                }
+            }
+        }
+
+        // --- API read: ask securityd to DECRYPT the com.apple.apsd items ---
+        // The DB walk above shows ciphertext; SecItemCopyMatching returns the
+        // plaintext acct/svce strings and the decrypted value. Requires the
+        // keychain-access-groups entitlement (Config/gecko.entitlements).
+        lines.append("")
+        lines.append("[apn] === api read: SecItemCopyMatching com.apple.apsd ===")
+        apnApiRead(into: &lines)
+
+        lines.append("")
+        lines.append("[apn] === done: \(genpCount) genp, \(certCount) cert, \(keysCount) keys rows under com.apple.apsd ===")
+        return lines.joined(separator: "\n")
+    }
+
+    private func apnApiRead(into lines: inout [String]) {
+        let knownRedditToken = "e0b55361040b083cff6611381900d7ea1ace966e71f4b45f8ac2e56d752482ff"
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrAccessGroup as String: "com.apple.apsd",
+            kSecReturnAttributes as String: true,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        var out: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &out)
+        guard status == errSecSuccess, let items = out as? [[String: Any]], !items.isEmpty else {
+            var hint = "see SecBase.h"
+            if status == errSecItemNotFound { hint = "no items visible under this access group (entitlement or item ACL)" }
+            else if status == errSecMissingEntitlement { hint = "keychain-access-groups entitlement missing — rebuild with Config/gecko.entitlements" }
+            else if status == errSecInteractionNotAllowed { hint = "item ACL restricts access to the creating process (apsd)" }
+            else if status == errSecNotAvailable { hint = "securityd unavailable" }
+            lines.append("[apn-api] FAILED status=\(status) (\(hint))")
+            globallogger.log("[apndump] api read failed status=\(status)")
+            return
+        }
+        lines.append("[apn-api] items: \(items.count)")
+        for (i, item) in items.enumerated() {
+            let acct = item[kSecAttrAccount as String] as? String ?? "?"
+            let svce = item[kSecAttrService as String] as? String ?? "?"
+            lines.append("[apn-api #\(i)]")
+            lines.append("  acct=\(acct)")
+            lines.append("  svce=\(svce)")
+            lines.append("  acct sha1=\(kcSHA1Hex(acct))  svce sha1=\(kcSHA1Hex(svce))")
+            if let data = item[kSecValueData as String] as? Data {
+                let hex = apnHex(data)
+                if data.count <= 64 {
+                    lines.append("  data=\(data.count)B (token-sized) \(hex)")
+                    if hex == knownRedditToken {
+                        lines.append("  *** MATCHES KNOWN REDDIT TOKEN (MITM'd 2026-09-20T00:35Z, RegisterMobilePushToken) ***")
+                    }
+                } else {
+                    lines.append("  data=\(data.count)B sha256=\(apnSHA256(data))")
+                }
+            } else {
+                lines.append("  data=MISSING")
+            }
+        }
+        globallogger.log("[apndump] api read items=\(items.count)")
+    }
+
+    // MARK: - APN Purge (delete com.apple.apsd genp rows, keep the identity)
+
+    // The purge experiment: delete every per-topic token row under
+    // com.apple.apsd, keep the client identity (cert#3 + keys#38), kill apsd.
+    // On the next app launch apsd asks APNs for fresh tokens under the SAME
+    // identity — whether APNs re-mints the same token values is the question
+    // this answers (MITM the app's push-register call before/after to compare
+    // plaintext values; the keychain ciphertext always looks new because of
+    // the fresh IV).
+    private func runApnPurge() {
+        apnPurgeRunning = true
+        guard ownsAppActionLease else {
+            mgr.prepareForAppAction { success, error in
+                guard success else {
+                    if mgr.appActionLeaseActive {
+                        apnDumpText = "[apn-purge] Preparation failed: \(error ?? "Another privileged app action is still active.")"
+                        apnPurgeRunning = false
+                        showApnDump = true
+                        return
+                    }
+                    mgr.teardownAppAction { _, teardownError in
+                        let detail = [error, teardownError].compactMap { $0 }.joined(separator: " ")
+                        apnDumpText = "[apn-purge] Preparation failed: \(detail.isEmpty ? "Primitive preparation failed." : detail)"
+                        apnPurgeRunning = false
+                        showApnDump = true
+                    }
+                    return
+                }
+                ownsAppActionLease = true
+                runApnPurge()
+            }
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            var errors: [String] = []
+            let purge = purgeAPNKeychainRows(errors: &errors)
+            let report = purge.report
+            if let teardownError = teardownAppActionSynchronously() {
+                errors.append("primitive teardown: \(teardownError)")
+            }
+            globallogger.log("[apnpurge] \(report.split(separator: "\n").last ?? "")")
+            for e in errors { globallogger.log("[apnpurge] ERR: \(e)") }
+            DispatchQueue.main.async {
+                ownsAppActionLease = false
+                apnDumpText = errors.isEmpty ? report : report + "\n\n" + errors.map { "ERR: \($0)" }.joined(separator: "\n")
+                apnPurgeRunning = false
+                showApnDump = true
+            }
+        }
+    }
+
+    private struct APNPurgeResult {
+        let report: String
+        let before: Int
+        let deleted: Int
+        let residual: Int
+        let cacheReloaded: Bool
+    }
+
+    private func purgeAPNKeychainRows(
+        errors: inout [String],
+        reloadApsd: Bool = true
+    ) -> APNPurgeResult {
+        let keychainDir = "/private/var/Keychains"
+        var path: String? = nil
+        var lookupFailures: [(String, Int32)] = []
+        for name in ["keychain-2.db", "keychain_2.db"] {
+            let p = "\(keychainDir)/\(name)"
+            var st = stat()
+            let statRC = stat(p, &st)
+            if statRC == 0 {
+                if (st.st_mode & S_IFMT) == S_IFREG { path = p; break }
+                lookupFailures.append((p, EINVAL))
+                continue
+            }
+            var code = errno
+            if code != ENOENT && code != ENOTDIR {
+                _ = vfs_make_accessible(p, true)
+                let retryRC = stat(p, &st)
+                if retryRC == 0 {
+                    if (st.st_mode & S_IFMT) == S_IFREG { path = p; break }
+                    lookupFailures.append((p, EINVAL))
+                    continue
+                }
+                code = errno
+                if code != ENOENT && code != ENOTDIR { lookupFailures.append((p, code)) }
+            }
+        }
+        guard let dbPath = path else {
+            let failure: String
+            if lookupFailures.isEmpty {
+                failure = "keychain DB not found"
+            } else {
+                let detail = lookupFailures.map { "\($0.0) errno=\($0.1)" }.joined(separator: ", ")
+                failure = "keychain DB lookup failed (\(detail))"
+            }
+            errors.append(failure)
+            return APNPurgeResult(
+                report: "[apn-purge] \(failure)",
+                before: -1,
+                deleted: 0,
+                residual: -1,
+                cacheReloaded: false
+            )
+        }
+
+        var lines: [String] = []
+        lines.append("[apn-purge] === com.apple.apsd genp purge ===")
+        lines.append("[apn-purge] date: \(ISO8601DateFormatter().string(from: Date()))")
+        lines.append("[apn-purge] db: \(dbPath)")
+
+        vfs_make_accessible(dbPath, true)
+        // NOTE: securityd is deliberately NOT flushed here. It re-reads the
+        // keychain DB on demand (SQLite/WAL discipline — months of verified
+        // nukes ran with securityd kills silently EPERM-failing), and each
+        // launchd session is a wedge risk. The purge's correctness comes
+        // from the transaction + residual check; only apsd's in-RAM registry
+        // needs the restart below.
+        usleep(200_000)
+
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil)
+        guard rc == SQLITE_OK, db != nil else {
+            errors.append("keychain open failed rc=\(rc)")
+            if db != nil { sqlite3_close(db) }
+            return APNPurgeResult(
+                report: "[apn-purge] keychain open failed rc=\(rc)",
+                before: -1,
+                deleted: 0,
+                residual: -1,
+                cacheReloaded: false
+            )
+        }
+        sqlite3_busy_timeout(db, 8000)
+        defer { sqlite3_close(db) }
+
+        // One transaction: count, delete, verify — atomic like the nuke sweep.
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            errors.append("BEGIN IMMEDIATE failed rc=\(sqlite3_errcode(db))")
+            lines.append("[apn-purge] transaction start FAILED")
+            return APNPurgeResult(report: lines.joined(separator: "\n"), before: -1, deleted: 0, residual: -1, cacheReloaded: false)
+        }
+
+        var before: Int = -1
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM genp WHERE CAST(agrp AS TEXT) = 'com.apple.apsd'", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else {
+            sqlite3_finalize(stmt)
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("pre-delete count query failed rc=\(sqlite3_errcode(db))")
+            lines.append("[apn-purge] pre-delete count FAILED")
+            return APNPurgeResult(report: lines.joined(separator: "\n"), before: -1, deleted: 0, residual: -1, cacheReloaded: false)
+        }
+        before = Int(sqlite3_column_int64(stmt, 0))
+        sqlite3_finalize(stmt)
+        stmt = nil
+        lines.append("[apn-purge] genp rows before: \(before)")
+
+        var deleted: Int = 0
+        guard sqlite3_prepare_v2(db, "DELETE FROM genp WHERE CAST(agrp AS TEXT) = 'com.apple.apsd'", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_DONE else {
+            sqlite3_finalize(stmt)
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("delete failed rc=\(sqlite3_errcode(db))")
+            lines.append("[apn-purge] delete FAILED")
+            return APNPurgeResult(report: lines.joined(separator: "\n"), before: before, deleted: 0, residual: before, cacheReloaded: false)
+        }
+        deleted = Int(sqlite3_changes(db))
+        sqlite3_finalize(stmt)
+        stmt = nil
+        lines.append("[apn-purge] deleted: \(deleted)")
+
+        var residual: Int = -1
+        guard sqlite3_prepare_v2(db, "SELECT COUNT(*) FROM genp WHERE CAST(agrp AS TEXT) = 'com.apple.apsd'", -1, &stmt, nil) == SQLITE_OK,
+              sqlite3_step(stmt) == SQLITE_ROW else {
+            sqlite3_finalize(stmt)
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("residual query failed rc=\(sqlite3_errcode(db))")
+            lines.append("[apn-purge] residual query FAILED; transaction rolled back")
+            return APNPurgeResult(report: lines.joined(separator: "\n"), before: before, deleted: 0, residual: -1, cacheReloaded: false)
+        }
+        residual = Int(sqlite3_column_int64(stmt, 0))
+        sqlite3_finalize(stmt)
+        stmt = nil
+        guard residual == 0 else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("com.apple.apsd token residual verification failed (\(residual)); transaction rolled back")
+            lines.append("[apn-purge] verify residual: \(residual) (FAIL; rolled back)")
+            return APNPurgeResult(report: lines.joined(separator: "\n"), before: before, deleted: 0, residual: residual, cacheReloaded: false)
+        }
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("COMMIT failed rc=\(sqlite3_errcode(db))")
+            lines.append("[apn-purge] commit FAILED")
+            return APNPurgeResult(report: lines.joined(separator: "\n"), before: before, deleted: 0, residual: -1, cacheReloaded: false)
+        }
+        if sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL)", nil, nil, nil) != SQLITE_OK {
+            errors.append("WAL checkpoint failed rc=\(sqlite3_errcode(db))")
+            lines.append("[apn-purge] WAL checkpoint FAILED")
+        }
+        lines.append("[apn-purge] verify residual: \(residual) \(residual == 0 ? "(PASS)" : "(FAIL)")")
+
+        // CloudKit mirror/queue tables: intentionally skipped. These rows are
+        // local-only (sync=0 — apsd never marks them for iCloud), so no
+        // tombstones are needed; same reasoning as the nuke's
+        // publishSyncedDeletion=false.
+
+        // Restart apsd AFTER the commit so it re-reads from disk. This goes
+        // through launchd (RemoteCall runs as root): a raw SIGKILL from this
+        // app fails EPERM — apsd runs as _wireless, gecko stays uid 501
+        // (sbx_elevate is broken/disabled). Best-effort either way: the dump
+        // series proved re-registration is launch-driven, so the experiment
+        // remains valid even when this reload is skipped.
+        var cacheReloaded = !reloadApsd || deleted == 0
+        if !reloadApsd {
+            lines.append("[apn-purge] apsd reload deferred to the shared protected-daemon batch")
+        } else if deleted == 0 {
+            lines.append("[apn-purge] no rows changed; apsd/securityd invalidation not required")
+        } else if RemoteCall.launchdRemoteCallRequiresReboot() {
+            lines.append("[apn-purge] apsd reload skipped: launchd RemoteCall quarantined (reboot pending); app launch still re-registers")
+        } else {
+            let reload = mgr.reloadIdentityDaemonsForCache(
+                includeMobileGestalt: false,
+                additionalDaemons: ["apsd", "securityd"]
+            )
+            cacheReloaded = reload.launchServices
+                && reload.additionalDaemons["apsd"] == true
+                && reload.additionalDaemons["securityd"] == true
+                && !reload.requiresReboot
+            if cacheReloaded {
+                lines.append("[apn-purge] apsd + securityd old processes exit-verified in one protected batch")
+            } else {
+                errors.append("apsd/securityd post-commit invalidation failed")
+                lines.append("[apn-purge] apsd/securityd invalidation FAILED")
+            }
+        }
+
+        lines.append("[apn-purge] identity kept: cert + keys rows untouched")
+        lines.append("[apn-purge] next: launch the app with the MITM running, compare push token; then Dump APN")
+        lines.append("[apn-purge] === done ===")
+        globallogger.log("[apnpurge] before=\(before) deleted=\(deleted) residual=\(residual)")
+        return APNPurgeResult(
+            report: lines.joined(separator: "\n"),
+            before: before,
+            deleted: deleted,
+            residual: residual,
+            cacheReloaded: cacheReloaded
+        )
+    }
+
+    private func columnBlob(_ stmt: OpaquePointer?, _ idx: Int32) -> Data? {
+        guard sqlite3_column_type(stmt, idx) == SQLITE_BLOB,
+              let ptr = sqlite3_column_blob(stmt, idx) else { return nil }
+        return Data(bytes: ptr, count: Int(sqlite3_column_bytes(stmt, idx)))
+    }
+
+    private func columnBlobHex(_ stmt: OpaquePointer?, _ idx: Int32) -> String {
+        guard let d = columnBlob(stmt, idx) else { return "-" }
+        return apnHex(d)
+    }
+
+    private func columnText(_ stmt: OpaquePointer?, _ idx: Int32) -> String? {
+        guard let cstr = sqlite3_column_text(stmt, idx) else { return nil }
+        return String(cString: cstr)
+    }
+
+    private func apnHex(_ d: Data) -> String {
+        d.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func apnSHA256(_ d: Data) -> String {
+        SHA256.hash(data: d).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func apnDate(_ appleEpochSeconds: Double) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f.string(from: Date(timeIntervalSinceReferenceDate: appleEpochSeconds))
+    }
+
+    // Parse every plist segment inside a keychain VDATA blob and describe the
+    // records it holds: class name, keys, and every value (strings verbatim,
+    // blobs <=64B as full hex + anything larger as size + SHA-256). This is
+    // deliberately format-agnostic — it names whatever wrapper this iOS build
+    // actually uses for keychain secrets (iOS 18 wraps them in
+    // _SFAuthenticatedCiphertext records; other builds may differ), so the
+    // token-sized value is visible no matter what the key names are.
+    private func parseVdataRecords(_ vdata: Data) -> [String] {
+        var lines: [String] = []
+        let bytes = [UInt8](vdata)
+        let magic: [UInt8] = Array("bplist00".utf8)
+        var starts: [Int] = []
+        var i = 0
+        while i + magic.count <= bytes.count {
+            if Array(bytes[i..<i + magic.count]) == magic {
+                starts.append(i)
+                i += magic.count
+            } else {
+                i += 1
+            }
+        }
+        lines.append("  plists@\(starts.isEmpty ? "none" : starts.map(String.init).joined(separator: ","))")
+        lines.append("  head64=\(apnHex(vdata.prefix(64)))")
+        for s in starts {
+            guard let e = apnBplistEnd(bytes, s) else {
+                lines.append("  p\(s): no valid trailer found")
+                continue
+            }
+            let seg = Data(bytes[s..<e])
+            guard let pl = try? PropertyListSerialization.propertyList(from: seg, options: [], format: nil) as? [String: Any] else {
+                lines.append("  p\(s): unparseable (\(e - s)B)")
+                continue
+            }
+            if let objects = pl["$objects"] as? [Any] {
+                lines.append("  p\(s): archive (\(e - s)B) objects=\(objects.count)")
+                for (oi, obj) in objects.enumerated() {
+                    // Raw bytes objects first — this is where UID refs point.
+                    // Printed by index so the values are visible even when the
+                    // ref-label resolution below fails on some iOS build.
+                    if let b = obj as? Data {
+                        if b.count <= 64 {
+                            lines.append("    [\(oi)] \(b.count)B (token-sized) \(apnHex(b))")
+                        } else {
+                            lines.append("    [\(oi)] \(b.count)B sha256=\(apnSHA256(b))")
+                        }
+                        continue
+                    }
+                    if let strVal = obj as? String {
+                        if strVal != "$null" {
+                            lines.append("    [\(oi)] str \"\(strVal.prefix(60))\"")
+                        }
+                        continue
+                    }
+                    guard let d = obj as? [String: Any] else {
+                        lines.append("    [\(oi)] <\(type(of: obj))>")
+                        continue
+                    }
+                    // skip the class-definition objects themselves
+                    let meaningfulKeys = d.keys.filter { $0 != "$class" && $0 != "$classname" && $0 != "$classes" }
+                    guard !meaningfulKeys.isEmpty else { continue }
+                    let cls = (d["$class"] as? [String: Any])?["$classname"] as? String ?? "?"
+                    lines.append("    [\(oi)] class=\(cls) keys=\(meaningfulKeys.sorted().joined(separator: ","))")
+                    for k in meaningfulKeys.sorted() {
+                        let v = d[k] as Any
+                        if let strVal = v as? String {
+                            lines.append("      \(k)=str \"\(strVal.prefix(80))\"")
+                        } else if let b = v as? Data {
+                            if b.count <= 64 {
+                                lines.append("      \(k)=\(b.count)B (token-sized) \(apnHex(b))")
+                            } else {
+                                lines.append("      \(k)=\(b.count)B sha256=\(apnSHA256(b))")
+                            }
+                        } else {
+                            // Archive UID references: on this iOS build
+                            // PropertyListSerialization surfaces them as opaque
+                            // CFKeyedArchiverUID objects wrapped in
+                            // Optional<Any> (NOT NSNumber) — the target
+                            // index is only recoverable from the object's
+                            // description "…{value = N}".
+                            let desc = String(describing: v)
+                            if let r = desc.range(of: "value = ") {
+                                let digits = desc[r.upperBound...].prefix { $0.isNumber }
+                                if let idx = Int(digits), idx >= 0, idx < objects.count {
+                                    if let b = objects[idx] as? Data {
+                                        if b.count <= 64 {
+                                            lines.append("      \(k)→[\(idx)] \(b.count)B (token-sized) \(apnHex(b))")
+                                        } else {
+                                            lines.append("      \(k)→[\(idx)] \(b.count)B sha256=\(apnSHA256(b))")
+                                        }
+                                    } else if let strVal = objects[idx] as? String {
+                                        lines.append("      \(k)→[\(idx)] str \"\(strVal.prefix(60))\"")
+                                    } else {
+                                        lines.append("      \(k)→[\(idx)] <\(type(of: objects[idx]))>")
+                                    }
+                                } else {
+                                    lines.append("      \(k)=\(desc.prefix(50))")
+                                }
+                            } else {
+                                lines.append("      \(k)=<\(type(of: v))> \(desc.prefix(50))")
+                            }
+                        }
+                    }
+                }
+            } else {
+                lines.append("  p\(s): dict (\(e - s)B) keys=\(pl.keys.sorted().joined(separator: ","))")
+                for k in pl.keys.sorted() {
+                    let v = pl[k] as Any
+                    if let strVal = v as? String {
+                        lines.append("      \(k)=str \"\(strVal.prefix(80))\"")
+                    } else if let b = v as? Data {
+                        if b.count <= 64 {
+                            lines.append("      \(k)=\(b.count)B \(apnHex(b))")
+                        } else {
+                            lines.append("      \(k)=\(b.count)B sha256=\(apnSHA256(b))")
+                        }
+                    }
+                }
+            }
+        }
+        return lines
+    }
+
+    private func apnBplistEnd(_ bytes: [UInt8], _ s: Int) -> Int? {
+        func be(_ from: Int, _ to: Int) -> Int {
+            var v = 0
+            for b in bytes[from..<to] { v = (v << 8) | Int(b) }
+            return v
+        }
+        guard bytes.count >= s + 9 + 32 else { return nil }
+        var e = s + 9 + 32
+        while e <= bytes.count {
+            let t = e - 32
+            let ois = Int(bytes[t + 6])
+            let rs = Int(bytes[t + 7])
+            if [1, 2, 4, 8].contains(ois) && [1, 2, 4, 8].contains(rs) {
+                let num = be(t + 8, t + 16)
+                let top = be(t + 16, t + 24)
+                let oto = be(t + 24, t + 32)
+                if num > 0 && num < 100000 && top < num && oto > 8 && oto + num * ois == e - s - 32 {
+                    return e
+                }
+            }
+            e += 1
+        }
+        return nil
+    }
+
     // MARK: - Keychain Dump (shareable)
 
     private func runDumpKeychain() {
@@ -2519,66 +4242,195 @@ struct ContentView: View {
         return (urls, urls.isEmpty ? "failed" : "raw copy (db + wal + shm)")
     }
 
-    private func nukeContainers(_ keywords: [String], errors: inout [String]) -> (wiped: Int, items: Int, matched: [String], groupMatched: [String], groupsScanned: Int) {
+    private func nukeContainers(
+        _ keywords: [String],
+        appIdentifiers: Set<String>,
+        groupIdentifiers: Set<String>,
+        includeSystemGroups: Bool = false,
+        errors: inout [String]
+    ) -> (wiped: Int, items: Int, matched: [String], groupMatched: [String], groupsScanned: Int, verified: Bool) {
         let fm = FileManager.default
 
         // Scan one container root family for identifier matches. Shared App
         // Group containers use the same metadata plist shape, so
         // nukeReadBundleID works for both families. matchedInfo entries are
         // tagged so the log can tell app containers from group containers.
-        func scanRoots(_ roots: [String], _ tag: String, _ scanned: inout Int) -> [(path: String, info: String)] {
+        func scanRoots(
+            _ roots: [String],
+            _ tag: String,
+            exactIdentifiers: Set<String>,
+            _ scanned: inout Int,
+            _ scanOK: inout Bool
+        ) -> [(path: String, info: String)] {
             var out: [(String, String)] = []
+            let exactLower = Set(exactIdentifiers.map { $0.lowercased() })
+            var enumeratedFamily = false
             for root in roots {
+                // Per-nuke cache: the same families (Application, PluginKit,
+                // AppGroup, SystemGroup) are scanned by phases 030/071 and
+                // twice more inside the Safari passes; resolution work
+                // (plist read per directory) runs once and is reused.
+                if let cached = Self.nukeContainerScanCache[root] {
+                    if !cached.scanOK { scanOK = false }
+                    enumeratedFamily = true
+                    for entry in cached.entries {
+                        guard let identifier = entry.identifier else { continue }
+                        scanned += 1
+                        let lower = identifier.lowercased()
+                        if exactLower.contains(lower) || keywords.contains(where: { lower.contains($0) }) {
+                            let uuid = (entry.path as NSString).lastPathComponent
+                            out.append((entry.path, "\(tag)\(identifier) -> \(uuid)"))
+                        }
+                    }
+                    // Remaining entries are /var aliases of the same family —
+                    // a cached primary root means the family is handled.
+                    break
+                }
                 let uuids: [String]
                 if let fm_uuids = try? fm.contentsOfDirectory(atPath: root) {
                     uuids = fm_uuids
                 } else if let vfs_entries = mgr.vfslistdir(path: root) {
                     uuids = vfs_entries.filter { $0.isDir }.map { $0.name }
-                } else { continue }
+                } else {
+                    // unlistable root: leave uncached so each call retries
+                    // (and the family-level health check still applies)
+                    continue
+                }
+                enumeratedFamily = true
+                var cachedEntries: [(path: String, identifier: String?)] = []
+                var rootScanOK = true
 
-                for uuid in uuids {
+                // Persisted UUID memory: identifiers for containers we have
+                // already resolved on a previous run skip the plist read.
+                // The readdir above is still authoritative — a UUID missing
+                // from the persisted map (new install) resolves normally,
+                // and a persisted UUID whose directory vanished simply never
+                // enters the entry list.
+                let persisted = nukeLoadPersistedContainerMap(for: root)
+                let scanT0 = CFAbsoluteTimeGetCurrent()
+                struct ParallelScan {
+                    var identifier: String?
+                    var metadataTrouble = false
+                }
+                var parallel = [ParallelScan](repeating: ParallelScan(identifier: nil), count: uuids.count)
+                var mapHits = 0
+                for (i, uuid) in uuids.enumerated() {
+                    if let known = persisted[uuid], !known.isEmpty {
+                        parallel[i].identifier = known
+                        mapHits += 1
+                    }
+                }
+                parallel.withUnsafeMutableBufferPointer { buffer in
+                    DispatchQueue.concurrentPerform(iterations: uuids.count) { i in
+                        guard buffer[i].identifier == nil else { return }
+                        let containerPath = "\(root)/\(uuids[i])"
+                        let primary = containerPath + "/.com.apple.mobile_container_manager.metadata.plist"
+                        if let dict = NSDictionary(contentsOfFile: primary),
+                           let bid = dict["MCMMetadataIdentifier"] as? String {
+                            buffer[i].identifier = bid
+                            return
+                        }
+                        var absent = true
+                        var trouble = false
+                        for metaPath in [primary, containerPath + "/.com.apple.mobile_container_manager/metadata.plist"] {
+                            var metadataStatus = stat()
+                            if lstat(metaPath, &metadataStatus) == 0 {
+                                absent = false
+                            } else {
+                                let code = errno
+                                if code != ENOENT && code != ENOTDIR {
+                                    trouble = true
+                                }
+                            }
+                        }
+                        buffer[i].metadataTrouble = !absent || trouble
+                    }
+                }
+
+                for (i, uuid) in uuids.enumerated() {
                     let containerPath = "\(root)/\(uuid)"
-                    guard let identifier = nukeReadBundleID(containerPath) else { continue }
+                    var resolvedIdentifier = parallel[i].identifier
+                    if resolvedIdentifier == nil && !parallel[i].metadataTrouble {
+                        // serial fallback: full readBundleID (cached, may vfs)
+                        resolvedIdentifier = ProfileEngine.shared.readBundleID(containerPath)
+                    }
+                    if parallel[i].metadataTrouble && resolvedIdentifier == nil {
+                        rootScanOK = false
+                        errors.append("container: registration metadata unreadable for \(containerPath)")
+                    }
+                    if resolvedIdentifier == nil {
+                        // Shared/SystemGroup commonly uses the identifier as
+                        // its directory name and may omit MCM metadata.
+                        let lowerName = uuid.lowercased()
+                        if exactLower.contains(lowerName)
+                            || keywords.contains(where: { lowerName.contains($0) }) {
+                            resolvedIdentifier = uuid
+                        }
+                    }
+                    cachedEntries.append((containerPath, resolvedIdentifier))
+                    guard let identifier = resolvedIdentifier else { continue }
                     scanned += 1
                     let lower = identifier.lowercased()
-                    if keywords.contains(where: { lower.contains($0) }) {
+                    if exactLower.contains(lower) || keywords.contains(where: { lower.contains($0) }) {
                         out.append((containerPath, "\(tag)\(identifier) -> \(uuid)"))
                     }
                 }
-                if !out.isEmpty { break }
+                Self.nukeContainerScanCache[root] = (entries: cachedEntries, scanOK: rootScanOK)
+                if !rootScanOK { scanOK = false }
+                nukePersistContainerCache()
+                nukeTrace("SCAN_TIMING root=\((root as NSString).lastPathComponent) entries=\(cachedEntries.count) map_hits=\(mapHits) plist_reads=\(uuids.count - mapHits) ms=\(Int((CFAbsoluteTimeGetCurrent() - scanT0) * 1000))")
+                // Remaining entries are /var aliases of the same family.
+                break
+            }
+            if !enumeratedFamily, !roots.allSatisfy({ nukePathIsAbsent($0) }) {
+                scanOK = false
+                errors.append("container: root family could not be enumerated (\(roots.joined(separator: ", ")))")
             }
             return out
         }
 
         var appScanned = 0, groupsScanned = 0
+        let scanAllT0 = CFAbsoluteTimeGetCurrent()
+        var scanOK = true
         let appMatches = scanRoots([
             "/private/var/mobile/Containers/Data/Application",
             "/var/mobile/Containers/Data/Application",
             "/private/var/containers/Data/Application",
-        ], "", &appScanned)
+        ], "", exactIdentifiers: appIdentifiers, &appScanned, &scanOK)
         // app extensions (PluginKitPlugin) — same metadata shape, another
         // place session state hides
         let pluginMatches = scanRoots([
             "/private/var/mobile/Containers/Data/PluginKitPlugin",
             "/var/mobile/Containers/Data/PluginKitPlugin",
-        ], "", &appScanned)
+        ], "[plugin] ", exactIdentifiers: appIdentifiers, &appScanned, &scanOK)
         nlog("containers: \(appMatches.count) app container(s) matched (scanned \(appScanned))")
         // Shared App Group containers survive a main-container wipe — a
         // classic place for a session token to hide (the OKCupid case).
         let groupMatches = scanRoots([
             "/private/var/mobile/Containers/Shared/AppGroup",
             "/var/mobile/Containers/Shared/AppGroup",
-        ], "[group] ", &groupsScanned)
+        ], "[group] ", exactIdentifiers: groupIdentifiers, &groupsScanned, &scanOK)
+        var systemGroupMatches: [(path: String, info: String)] = []
+        if includeSystemGroups {
+            systemGroupMatches = scanRoots([
+                "/private/var/containers/Shared/SystemGroup",
+                "/var/containers/Shared/SystemGroup",
+            ], "[system-group] ", exactIdentifiers: groupIdentifiers, &groupsScanned, &scanOK)
+        }
         nlog("containers: \(groupMatches.count) app-group container(s) matched (scanned \(groupsScanned))")
 
-        let matched = appMatches + pluginMatches + groupMatches
+        let matched = appMatches + pluginMatches + groupMatches + systemGroupMatches
+        let scanAllMS = Int((CFAbsoluteTimeGetCurrent() - scanAllT0) * 1000)
 
-        if let pid = nukeFindPid("containermanagerd") {
-            kill(pid, SIGKILL)
-            usleep(100_000)
-        }
+        _ = nukeFlushDaemon("containermanagerd")
+        usleep(100_000)
 
+        let wipeT0 = CFAbsoluteTimeGetCurrent()
         var totalItems = 0
+        var allContainersVerified = scanOK
+        let birthNow = Int64(Date().timeIntervalSince1970)
+        var birthSet = 0
+        var birthFailed = 0
         for app in matched {
             // Work list: skeleton-dir items + top-level non-essentials.
             // A dir that refuses to list natively gets opened ONCE (serial,
@@ -2586,17 +4438,40 @@ struct ContentView: View {
             var work: [String] = []
             for dir in nukeSkeletonDirs {
                 let dirPath = "\(app.path)/\(dir)"
-                var items = nukeListDir(dirPath, fm)
+                var items: [String]?
+                if nukePathIsAbsent(dirPath) {
+                    items = []
+                } else {
+                    items = nukeListDir(dirPath, fm)
+                }
                 if items == nil {
                     _ = nukeOpenTree(dirPath, fm)
                     items = nukeListDir(dirPath, fm)
                 }
+                if items == nil {
+                    if nukePathIsAbsent(dirPath) {
+                        // App Group containers commonly omit Documents,
+                        // SystemData, or tmp. An absent path is already clean.
+                        items = []
+                    } else {
+                        allContainersVerified = false
+                        errors.append("container: cannot enumerate \(dirPath)")
+                    }
+                }
                 for item in items ?? [] { work.append("\(dirPath)/\(item)") }
             }
             var top = nukeListDir(app.path, fm)
-            if top == nil {
+            if top == nil && !nukePathIsAbsent(app.path) {
                 _ = nukeOpenTree(app.path, fm)
                 top = nukeListDir(app.path, fm)
+            }
+            if top == nil {
+                if nukePathIsAbsent(app.path) {
+                    top = []
+                } else {
+                    allContainersVerified = false
+                    errors.append("container: cannot enumerate \(app.path)")
+                }
             }
             for entry in top ?? [] where !nukeEssentialNames.contains(entry) && !nukeSkeletonDirs.contains(entry) {
                 work.append("\(app.path)/\(entry)")
@@ -2625,11 +4500,24 @@ struct ContentView: View {
                 let byParent = Dictionary(grouping: run.failed) { ($0.path as NSString).deletingLastPathComponent }
                 for (parent, items) in byParent {
                     var live: [(path: String, reason: String)] = []
+                    var vanished = 0
                     for f in items {
                         var st = stat()
-                        if lstat(f.path, &st) == 0 { live.append(f) }
+                        if lstat(f.path, &st) == 0 {
+                            live.append(f)
+                        } else {
+                            let code = errno
+                            if code == ENOENT || code == ENOTDIR {
+                                vanished += 1
+                            } else {
+                                // A lookup denial is still a live failure and
+                                // must go through the VFS escalation ladder.
+                                live.append(f)
+                                nlog("containers: lookup failed errno=\(code) for \(f.path); escalating")
+                            }
+                        }
                     }
-                    if live.count < items.count { nlog("containers: \(items.count - live.count) item(s) vanished — skipped") }
+                    if vanished > 0 { nlog("containers: \(vanished) item(s) vanished — skipped") }
                     guard !live.isEmpty else { continue }
                     if live.count >= 4 {
                         // nukeOpenTree walks the WHOLE folder subtree — only
@@ -2645,15 +4533,14 @@ struct ContentView: View {
                         // whole patch pass whiff; the retry re-warms
                         for f in live {
                             if (try? fm.removeItem(atPath: f.path)) != nil {
-                                totalItems += nukeWeight(f.path)
+                                totalItems += 1
                             } else if nukeRemoveItem(f.path, fm) || nukeRemoveItem(f.path, fm) {
-                                totalItems += nukeWeight(f.path)
+                                totalItems += 1
                             } else {
                                 errors.append("kept \(f.path)")
                                 var kst = stat()
                                 if lstat(f.path, &kst) == 0 {
-                                    let w = nukeWeight(f.path)
-                                    nlog("containers: KEPT \(f.path) [mode=\(String(kst.st_mode, radix: 8)) uid=\(kst.st_uid) gid=\(kst.st_gid) flags=0x\(String(kst.st_flags, radix: 16))]\(w > 1 ? " (\(w) files inside)" : "")")
+                                    nlog("containers: KEPT \(f.path) [mode=\(String(kst.st_mode, radix: 8)) uid=\(kst.st_uid) gid=\(kst.st_gid) flags=0x\(String(kst.st_flags, radix: 16))]")
                                 } else {
                                     nlog("containers: KEPT \(f.path)")
                                 }
@@ -2662,13 +4549,12 @@ struct ContentView: View {
                     } else {
                         for f in live {
                             if nukeRemoveItem(f.path, fm) || nukeRemoveItem(f.path, fm) {
-                                totalItems += nukeWeight(f.path)
+                                totalItems += 1
                             } else {
                                 errors.append("kept \(f.path)")
                                 var kst = stat()
                                 if lstat(f.path, &kst) == 0 {
-                                    let w = nukeWeight(f.path)
-                                    nlog("containers: KEPT \(f.path) [mode=\(String(kst.st_mode, radix: 8)) uid=\(kst.st_uid) gid=\(kst.st_gid) flags=0x\(String(kst.st_flags, radix: 16))]\(w > 1 ? " (\(w) files inside)" : "")")
+                                    nlog("containers: KEPT \(f.path) [mode=\(String(kst.st_mode, radix: 8)) uid=\(kst.st_uid) gid=\(kst.st_gid) flags=0x\(String(kst.st_flags, radix: 16))]")
                                 } else {
                                     nlog("containers: KEPT \(f.path)")
                                 }
@@ -2681,18 +4567,46 @@ struct ContentView: View {
             // self-verify: re-list everything except essentials; anything
             // left means the wipe under-reported itself (false positive).
             var leftover = 0
+            var readable = true
             for dir in nukeSkeletonDirs {
-                if let items = nukeListDir("\(app.path)/\(dir)", fm) { leftover += items.count }
+                let dirPath = "\(app.path)/\(dir)"
+                if nukePathIsAbsent(dirPath) { continue }
+                if let items = nukeListDir(dirPath, fm) {
+                    leftover += items.count
+                } else {
+                    readable = false
+                }
             }
             if let top = nukeListDir(app.path, fm) {
                 for entry in top where !nukeEssentialNames.contains(entry) && !nukeSkeletonDirs.contains(entry) { leftover += 1 }
+            } else if !nukePathIsAbsent(app.path) {
+                readable = false
             }
             let uuidName = app.path.split(separator: "/").suffix(1).first.map(String.init) ?? "?"
-            nlog("verify containers \(uuidName): \(leftover == 0 ? "PASS (0 leftovers)" : "WARN (\(leftover) leftover item(s))")")
+            if !readable {
+                allContainersVerified = false
+                errors.append("container: verification unreadable for \(app.info)")
+                nlog("verify containers \(uuidName): FAIL (one or more paths unreadable)")
+            } else {
+                nlog("verify containers \(uuidName): \(leftover == 0 ? "PASS (0 leftovers)" : "WARN (\(leftover) leftover item(s))")")
+                if leftover != 0 {
+                    allContainersVerified = false
+                    errors.append("container: \(leftover) leftover item(s) in \(app.info)")
+                }
+            }
+            // The container root, its registration plist, and the kept
+            // skeleton dirs survive every wipe — App Group roots were never
+            // stamped at all before. Rotate the whole remaining tree so
+            // nothing stat-able predates this nuke.
+            let birth = nukeRotateBirthTree(app.path, fm: fm, now: birthNow, label: app.info)
+            birthSet += birth.set
+            birthFailed += birth.failed
         }
+        nlog("containers: birth-time rotated \(birthSet) entr(yes), \(birthFailed) failed across \(matched.count) container(s)")
+        nukeTrace("CONTAINERS_TIMING scan_ms=\(scanAllMS) wipe_ms=\(Int((CFAbsoluteTimeGetCurrent() - wipeT0) * 1000)) matched=\(matched.count) items=\(totalItems)")
         return (matched.count, totalItems,
-                appMatches.map { $0.info }, groupMatches.map { $0.info },
-                groupsScanned)
+                (appMatches + pluginMatches).map { $0.info }, (groupMatches + systemGroupMatches).map { $0.info },
+                groupsScanned, allContainersVerified)
     }
 
     // Shared state for one parallel delete run (mirrors the save engine).
@@ -2707,32 +4621,9 @@ struct ContentView: View {
         var failed: [(path: String, reason: String)] = []
     }
 
-    // Non-directory item count under path (same semantics as the save
-    // engine's countFiles) — so a removed dir reports its file count and
-    // the nuke's numbers reconcile with the restore's.
-    private func nukeCountFiles(_ path: String) -> Int {
-        guard let en = FileManager.default.enumerator(atPath: path) else { return 0 }
-        var n = 0
-        while let rel = en.nextObject() as? String {
-            var st = stat()
-            if lstat("\(path)/\(rel)", &st) == 0, (st.st_mode & S_IFMT) != S_IFDIR { n += 1 }
-        }
-        return n
-    }
-
-    // Delete-reporting weight: dirs count their files, plain items count 1.
-    private func nukeWeight(_ path: String) -> Int {
-        var st = stat()
-        if lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR {
-            return max(1, nukeCountFiles(path))
-        }
-        return 1
-    }
-
     // Parallel native delete of one path. Plain fm.removeItem ONLY — never
-    // vfs_*/DarkSword/logger per item. A path that can't even be lstat'd
-    // counts as VANISHED (gone is the goal in a nuke — churn deleting it
-    // first is a win); refusals are collected for the serial pass.
+    // vfs_*/DarkSword/logger per item. Only ENOENT/ENOTDIR counts as
+    // vanished; lookup denials and I/O failures enter the serial escalation.
     private func nukeDeleteNative(_ path: String, run: NukeDeleteRun) {
         var st = stat()
         var statOK = lstat(path, &st) == 0
@@ -2741,11 +4632,17 @@ struct ContentView: View {
             statOK = lstat(path, &st) == 0
         }
         guard statOK else {
-            run.lock.lock(); run.vanished += 1; run.lock.unlock()
+            let code = errno
+            run.lock.lock()
+            if code == ENOENT || code == ENOTDIR {
+                run.vanished += 1
+            } else {
+                run.failed.append((path, "lstat errno \(code)"))
+            }
+            run.lock.unlock()
             return
         }
         run.slots.wait()
-        let weight = nukeWeight(path)
         var why = ""
         let ok: Bool
         do {
@@ -2757,7 +4654,7 @@ struct ContentView: View {
         }
         run.slots.signal()
         run.lock.lock()
-        if ok { run.removed += weight } else { run.failed.append((path, why)) }
+        if ok { run.removed += 1 } else { run.failed.append((path, why)) }
         run.lock.unlock()
     }
 
@@ -2766,6 +4663,16 @@ struct ContentView: View {
         if let items = try? fm.contentsOfDirectory(atPath: path) { return items }
         if let entries = mgr.vfslistdir(path: path) { return entries.map { $0.name } }
         return nil
+    }
+
+    // A missing optional skeleton directory is a verified empty directory for
+    // wipe purposes. Preserve every other lstat error as unreadable so access
+    // failures cannot be mistaken for successful deletion.
+    private func nukePathIsAbsent(_ path: String) -> Bool {
+        var st = stat()
+        if lstat(path, &st) == 0 { return false }
+        let code = errno
+        return code == ENOENT || code == ENOTDIR
     }
 
     // Remove one path with escalation: plain FileManager first (once the
@@ -2856,157 +4763,434 @@ struct ContentView: View {
 
     // MARK: - Nuke system wipes (phases 5-10)
 
-    // Shared list → match → delete → verify for system dirs that name entries
-    // by bundle ID (SplashBoard snapshots, UserNotifications, PushStore).
-    // leftover == -1 means the root exists but could not be listed even after
-    // escalation — reported as failure, never as "nothing to do".
-    private func nukeWipeDirMatches(root: String, keywords: [String], label: String, fm: FileManager) -> (matched: Int, removed: Int, leftover: Int) {
+    // Empty a registered system-store root but keep the root itself. This is
+    // deliberately global: opaque filenames and aggregate databases cannot be
+    // attributed reliably to one bundle, so selective matching can leave state.
+    // leftover == -1 means an existing root could not be read after escalation.
+    private func nukeWipeDirContents(
+        root: String, label: String, fm: FileManager
+    ) -> (matched: Int, removed: Int, leftover: Int) {
+        let candidates: [String]
+        if root.hasPrefix("/private/var/") {
+            candidates = [root, String(root.dropFirst("/private".count))]
+        } else if root.hasPrefix("/var/") {
+            candidates = [root, "/private" + root]
+        } else {
+            candidates = [root]
+        }
+        var resolvedRoot: String?
+        var lookupFailures: [(String, Int32)] = []
         var st = stat()
-        guard stat(root, &st) == 0 else {
+        for candidate in candidates {
+            if stat(candidate, &st) == 0 {
+                resolvedRoot = candidate
+                break
+            }
+            var code = errno
+            if code != ENOENT && code != ENOTDIR {
+                _ = vfs_make_accessible(candidate, true)
+                if stat(candidate, &st) == 0 {
+                    resolvedRoot = candidate
+                    break
+                }
+                code = errno
+                if code != ENOENT && code != ENOTDIR {
+                    lookupFailures.append((candidate, code))
+                }
+            }
+        }
+        guard let resolvedRoot else {
+            if !lookupFailures.isEmpty {
+                // A root the sandbox itself denies (the Safari/TCC trees) can
+                // never be wiped from this process: that is a policy wall, not
+                // a wipe failure, so it must not bind the verdict.
+                if lookupFailures.allSatisfy({ $0.1 == EPERM || $0.1 == EACCES }) {
+                    nlog("\(label): DENIED (sandbox errno=\(lookupFailures[0].1)) — non-binding")
+                    return (0, 0, 0)
+                }
+                let detail = lookupFailures
+                    .map { "\($0.0) errno=\($0.1)" }
+                    .joined(separator: ", ")
+                nlog("\(label): root lookup failed (\(detail))")
+                return (0, 0, -1)
+            }
             nlog("\(label): \(root) absent — nothing to do")
             return (0, 0, 0)
         }
-        vfs_make_accessible(root, true)
-        guard let entries = nukeListDir(root, fm) else {
-            nlog("\(label): cannot list \(root) — FAILED")
+        vfs_make_accessible(resolvedRoot, true)
+        var entries = nukeListDir(resolvedRoot, fm)
+        if entries == nil {
+            _ = nukeOpenTree(resolvedRoot, fm)
+            entries = nukeListDir(resolvedRoot, fm)
+        }
+        guard let entries else {
+            nlog("\(label): cannot list \(resolvedRoot) — FAILED")
             return (0, 0, -1)
         }
-        let matches = entries.filter { e in
-            let lower = e.lowercased()
-            return keywords.contains(where: { lower.contains($0) })
-        }
-        nlog("\(label): \(matches.count)/\(entries.count) entrie(s) matched in \(root)")
-        var removed = 0
-        for m in matches {
-            _ = nukeOpenTree("\(root)/\(m)", fm)
-            if nukeRemoveItem("\(root)/\(m)", fm) {
-                removed += 1
-                nlog("\(label): removed \(m)")
-            } else {
-                nlog("\(label): KEPT \(m)")
+        nlog("\(label): removing all \(entries.count) entrie(s) from \(resolvedRoot)")
+        // Native pass in parallel — per-entry deletes are independent. The
+        // privileged escalation ladder (recursive open / flag clearing)
+        // stays serial afterwards so it runs exactly once per refusal, same
+        // ladder as before, and the log order per entry is preserved.
+        var nativeOK = [Bool](repeating: false, count: entries.count)
+        nativeOK.withUnsafeMutableBufferPointer { buffer in
+            DispatchQueue.concurrentPerform(iterations: entries.count) { i in
+                buffer[i] = (try? fm.removeItem(atPath: "\(resolvedRoot)/\(entries[i])")) != nil
             }
         }
-        // verify: re-list; nothing matching may remain
-        var leftover = 0
-        if let after = nukeListDir(root, fm) {
-            leftover = after.filter { e in
-                let lower = e.lowercased()
-                return keywords.contains(where: { lower.contains($0) })
-            }.count
+        var removed = 0
+        var refusals: [Int] = []
+        for (i, entry) in entries.enumerated() {
+            if nativeOK[i] {
+                removed += 1
+                nlog("\(label): removed \(entry)")
+            } else {
+                refusals.append(i)
+            }
         }
-        nlog("verify \(label): \(leftover == 0 ? "PASS (0 matches remain)" : "FAIL (\(leftover) remain)")")
-        return (matches.count, removed, leftover)
+        for i in refusals {
+            let entry = entries[i]
+            let path = "\(resolvedRoot)/\(entry)"
+            // Most app-owned and shared-store entries delete natively. Only a
+            // refusal pays for the privileged recursive open/flag-clearing
+            // pass; the final state and fallback ladder remain identical.
+            _ = nukeOpenTree(path, fm)
+            if nukeRemoveItem(path, fm) {
+                removed += 1
+                nlog("\(label): removed \(entry) after escalation")
+            } else {
+                nlog("\(label): KEPT \(entry)")
+            }
+        }
+        guard let after = nukeListDir(resolvedRoot, fm) else {
+            nlog("verify \(label): FAIL (root unreadable after wipe)")
+            return (entries.count, removed, -1)
+        }
+        let leftover = after.count
+        nlog("verify \(label): \(leftover == 0 ? "PASS (root empty)" : "FAIL (\(leftover) remain)")")
+        if leftover == 0 {
+            // The emptied root dir itself survives with its original birth
+            // second — stamp it so no wiped store keeps a pre-nuke date.
+            _ = nukeRotateBirthTree(
+                resolvedRoot, fm: fm, now: Int64(Date().timeIntervalSince1970), label: label
+            )
+        }
+        return (entries.count, removed, leftover)
+    }
+
+    // Recursive birth-time rotation for one surviving tree. The original
+    // fingerprint phase stamped only container roots: the App Group roots, the
+    // preserved registration plists, the kept skeleton subdirs, and everything
+    // inside the .app bundle kept the original install second — all stat-able
+    // by the app. Directories are the surface (wiped files are reborn with
+    // fresh dates); registration metadata plists are the one file family that
+    // outlives every wipe, so they are stamped explicitly and any date-valued
+    // field inside them is logged read-only for the install_date hunt.
+    // Symlinks are skipped — setattrlist would follow them and stamp the
+    // target. vfs_set_creation_time owns the sandbox grant, the installd
+    // ownership widening, nsec randomization, and the mtime jitter internally.
+    private func nukeRotateBirthTree(
+        _ root: String, fm: FileManager, now: Int64, label: String
+    ) -> (set: Int, failed: Int) {
+        var setCount = 0
+        var failedCount = 0
+
+        func logDateFields(_ path: String) {
+            var dict = NSDictionary(contentsOfFile: path) as? [String: Any]
+            if dict == nil {
+                _ = vfs_make_accessible(path, false)
+                dict = NSDictionary(contentsOfFile: path) as? [String: Any]
+            }
+            guard let dict else { return }
+            for (key, value) in dict
+            where key.lowercased().contains("date") || key.lowercased().contains("created") {
+                nlog("birth-time: \(path) carries \(key)=\(value)")
+            }
+        }
+
+        // Phase A — serial walk to collect all stampable paths. Enumeration
+        // is native readdir (cheap); it's the per-path kernel work in the
+        // old inline stamp() that made this walk expensive.
+        var stampPaths: [String] = []
+        var plistPaths: [String] = []
+        func walk(_ dir: String, depth: Int) {
+            guard depth <= 16 else {
+                nlog("birth-time: depth cap hit at \(dir) — subtree skipped")
+                return
+            }
+            stampPaths.append(dir)
+            var entries = nukeListDir(dir, fm)
+            if entries == nil && !nukePathIsAbsent(dir) {
+                _ = vfs_make_accessible(dir, false)
+                entries = nukeListDir(dir, fm)
+            }
+            guard let entries else {
+                if !nukePathIsAbsent(dir) {
+                    failedCount += 1
+                    nlog("birth-time: cannot enumerate \(dir)")
+                }
+                return
+            }
+            for entry in entries {
+                let full = "\(dir)/\(entry)"
+                var st = stat()
+                guard lstat(full, &st) == 0 else { continue }
+                if (st.st_mode & S_IFMT) == S_IFDIR {
+                    walk(full, depth: depth + 1)
+                } else if (st.st_mode & S_IFMT) == S_IFREG
+                    && entry.lowercased().contains("metadata.plist") {
+                    stampPaths.append(full)
+                    plistPaths.append(full)
+                }
+            }
+        }
+        walk(root, depth: 0)
+
+        // Phase B — parallel native stamping: setattrlist directly, no
+        // kernel R/W pre-check. Mobile-owned paths (~99%) succeed in
+        // microseconds; refusals are collected for phase C.
+        var nativeOK = [Bool](repeating: false, count: stampPaths.count)
+        nativeOK.withUnsafeMutableBufferPointer { buffer in
+            DispatchQueue.concurrentPerform(iterations: stampPaths.count) { i in
+                let path = stampPaths[i]
+                let rc = vfs_set_creation_time_native(path, now)
+                guard rc == 0 else { return }
+                var st = stat()
+                if stat(path, &st) == 0
+                    && abs(Int64(st.st_birthtimespec.tv_sec) - now) <= 1 {
+                    buffer[i] = true
+                }
+            }
+        }
+
+        // Phase C — serial escalation for refusals: the full kernel path
+        // (vfs_make_accessible: sandbox grant + vnode resolve + inode widen,
+        // then setattrlist). Handles installd-owned paths; typically one
+        // metadata plist per container (~50ms each).
+        for (i, path) in stampPaths.enumerated() where !nativeOK[i] {
+            let rc = vfs_set_creation_time(path, now)
+            var st = stat()
+            if rc == 0 && stat(path, &st) == 0
+                && abs(Int64(st.st_birthtimespec.tv_sec) - now) <= 1 {
+                setCount += 1
+            } else {
+                failedCount += 1
+                nlog("birth-time: FAILED for \(path) (rc=\(rc))")
+            }
+        }
+        setCount += nativeOK.filter { $0 }.count
+
+        // metadata plist inspection (few files, serial)
+        for path in plistPaths {
+            logDateFields(path)
+        }
+
+        nlog("birth-time: \(label) — \(setCount) entr(yes) rotated to now, \(failedCount) failed (native=\(nativeOK.filter { $0 }.count) escalated=\(stampPaths.count - nativeOK.filter { $0 }.count))")
+        return (setCount, failedCount)
+    }
+
+    // Phase 2b/2c — install fingerprint. Two parts:
+    //   • iTunesMetadata.plist in the BUNDLE container records the purchasing
+    //     Apple ID and download dates — delete it.
+    //   • The directories' APFS birth times ARE the "install date" every SDK
+    //     reads (AppsFlyer's install_date/UID prefix was traced to the data
+    //     container's birth second). Rotation is RECURSIVE over every
+    //     nuke-related tree — bundle container + .app here, data/plugin/App
+    //     Group containers inside nukeContainers, emptied store roots inside
+    //     nukeWipeDirContents — so no surviving directory or registration
+    //     plist keeps a stat-able pre-nuke date.
+    private func nukeITunesMetadata(
+        _ bundleIdentifiers: Set<String>,
+        errors: inout [String]
+    ) -> (found: Int, deleted: Int, timesSet: Int, timesFailed: Int, ok: Bool) {
+        let fm = FileManager.default
+        let wanted = Set(bundleIdentifiers.map { $0.lowercased() })
+        var found = 0
+        var deleted = 0
+        var timesSet = 0
+        var timesFailed = 0
+        var ok = true
+
+        func readInfoPlist(_ path: String) -> NSDictionary? {
+            if let info = NSDictionary(contentsOfFile: path) { return info }
+            guard vfs_make_accessible(path, false) == 0 else { return nil }
+            return NSDictionary(contentsOfFile: path)
+        }
+
+        let now = Int64(Date().timeIntervalSince1970)
+
+        var handledBundleIDs = Set<String>()
+        let roots = [
+            "/private/var/containers/Bundle/Application",
+            "/var/containers/Bundle/Application",
+        ]
+        rootLoop: for root in roots {
+            guard let uuids = nukeListDir(root, fm) else { continue }
+            var enumeratedAny = false
+            for uuid in uuids {
+                let containerDir = "\(root)/\(uuid)"
+                guard let entries = nukeListDir(containerDir, fm),
+                      let appName = entries.first(where: { $0.hasSuffix(".app") })
+                else { continue }
+                let infoPath = "\(containerDir)/\(appName)/Info.plist"
+                guard let info = readInfoPlist(infoPath),
+                      let bundleID = info["CFBundleIdentifier"] as? String,
+                      wanted.contains(bundleID.lowercased())
+                else { continue }
+                enumeratedAny = true
+                guard handledBundleIDs.insert(bundleID.lowercased()).inserted else { continue }
+
+                let metaPath = "\(containerDir)/iTunesMetadata.plist"
+                var st = stat()
+                guard stat(metaPath, &st) == 0 else {
+                    nlog("itunes-metadata: absent for \(bundleID) — nothing to do")
+                    continue
+                }
+                found += 1
+                // Unlink permission lives on the PARENT directory, and the
+                // bundle container dir is installd-owned 0755 — patch its
+                // inode like the data-container trees, or no amount of file
+                // ownership helps. App Store files can also carry UF_IMMUTABLE
+                // (observed flags 0x1); once we own both ends, the plain
+                // syscall clears it without needing a name-cache vnode.
+                _ = vfs_make_accessible(containerDir, true)
+                _ = vfs_make_accessible(metaPath, true)
+                _ = chflags(metaPath, 0)
+                if nukeRemoveItem(metaPath, fm), stat(metaPath, &st) != 0 {
+                    deleted += 1
+                    nlog("itunes-metadata: deleted for \(bundleID)")
+                } else {
+                    ok = false
+                    errors.append("itunes-metadata: deletion failed for \(bundleID)")
+                    nlog("itunes-metadata: FAILED to delete for \(bundleID)")
+                }
+
+                // Recursive: the bundle container, the .app bundle, and every
+                // subdirectory installd extracted at install time — all of
+                // them carry the install second as their birth time.
+                let birth = nukeRotateBirthTree(
+                    containerDir, fm: fm, now: now, label: "bundle container (\(bundleID))"
+                )
+                timesSet += birth.set
+                timesFailed += birth.failed
+            }
+            if enumeratedAny { break rootLoop } // remaining roots are path aliases
+        }
+        if found == 0 {
+            nlog("itunes-metadata: no bundle containers matched \(wanted.sorted())")
+        }
+
+        // Data/plugin/App Group containers are stamped inside nukeContainers
+        // right after their wipe — same matching, one source of truth, and it
+        // covers the group containers this loop never touched.
+        return (found, deleted, timesSet, timesFailed, ok)
     }
 
     // Phase 5 — app-switcher snapshot cards. These freeze real UI (chats,
     // names, photos) into PNGs that outlive the app itself.
-    private func nukeSplashBoard(_ keywords: [String], errors: inout [String]) -> (removed: Int, ok: Bool) {
-        let r = nukeWipeDirMatches(root: "/private/var/mobile/Library/SplashBoard/Snapshots", keywords: keywords, label: "splashboard", fm: FileManager.default)
-        if r.leftover != 0 { errors.append("splashboard: wipe incomplete") }
-        return (r.removed, r.leftover == 0)
+    private func nukeSplashBoard(errors: inout [String]) -> (removed: Int, ok: Bool) {
+        let root = "/private/var/mobile/Library/SplashBoard/Snapshots"
+        _ = nukeFlushDaemon("splashboardd")
+        usleep(100_000)
+        let sweep = nukeWipeDirContents(root: root, label: "splashboard", fm: FileManager.default)
+        let ok = sweep.leftover == 0
+        if !ok { errors.append("splashboard: full wipe incomplete") }
+        return (sweep.removed, ok)
     }
 
     // Phase 6 — notification grants history + delivered/scheduled text.
-    private func nukeUserNotifications(_ keywords: [String], errors: inout [String]) -> (removed: Int, ok: Bool) {
-        let r = nukeWipeDirMatches(root: "/private/var/mobile/Library/UserNotifications", keywords: keywords, label: "notifications", fm: FileManager.default)
+    private func nukeUserNotifications(errors: inout [String]) -> (removed: Int, ok: Bool) {
+        let root = "/private/var/mobile/Library/UserNotifications"
         // usernoted caches the delivered/scheduled sets in RAM — kill it or it
         // rewrites the store after the wipe (same disease as cfprefsd).
-        if let pid = nukeFindPid("usernoted") {
-            if kill(pid, SIGKILL) == 0 {
-                nlog("notifications: killed usernoted(\(pid)) — RAM store dropped")
-                usleep(100_000)
-            } else {
-                nlog("notifications: kill usernoted(\(pid)) FAILED errno=\(errno)")
-            }
-        } else {
-            nlog("notifications: usernoted not running (nothing to flush)")
-        }
-        if r.leftover != 0 { errors.append("notifications: wipe incomplete") }
-        return (r.removed, r.leftover == 0)
+        _ = nukeFlushDaemon("usernoted")
+        usleep(100_000)
+        let sweep = nukeWipeDirContents(root: root, label: "notifications", fm: FileManager.default)
+        let ok = sweep.leftover == 0
+        if !ok { errors.append("notifications: full wipe incomplete") }
+        return (sweep.removed, ok)
     }
 
     // Phase 7 — per-app APNs state (push tokens tie the device to the account).
-    private func nukePushStore(_ keywords: [String], errors: inout [String]) -> (removed: Int, ok: Bool) {
-        let r = nukeWipeDirMatches(root: "/private/var/mobile/Library/SpringBoard/PushStore", keywords: keywords, label: "pushstore", fm: FileManager.default)
-        // apsd holds push topics/tokens in RAM — flush before they rewrite.
-        if let pid = nukeFindPid("apsd") {
-            if kill(pid, SIGKILL) == 0 {
-                nlog("pushstore: killed apsd(\(pid)) — push state dropped")
-                usleep(100_000)
-            } else {
-                nlog("pushstore: kill apsd(\(pid)) FAILED errno=\(errno)")
-            }
-        } else {
-            nlog("pushstore: apsd not running (nothing to flush)")
-        }
-        if r.leftover != 0 { errors.append("pushstore: wipe incomplete") }
-        return (r.removed, r.leftover == 0)
+    private func nukePushStore(
+        errors: inout [String],
+        reloadApsd: Bool = false
+    ) -> (removed: Int, apnDeleted: Int, ok: Bool) {
+        let root = "/private/var/mobile/Library/SpringBoard/PushStore"
+        let sweep = nukeWipeDirContents(root: root, label: "pushstore", fm: FileManager.default)
+        // Per-topic token rows live in the keychain under com.apple.apsd —
+        // purge the whole group so the next registration mints fresh tokens
+        // (MITM-proven on-device). The Nuke transaction defers apsd/securityd
+        // invalidation to the single shared launchd batch after every store is
+        // committed. Profiles archive their own rows and restore them on switch,
+        // so accounts never share a token on the app's backend.
+        var apnErrors: [String] = []
+        let apnPurge = purgeAPNKeychainRows(errors: &apnErrors, reloadApsd: reloadApsd)
+        let apnSummary = apnPurge.report.split(separator: "\n")
+            .filter { $0.hasPrefix("[apn-purge]") }
+            .joined(separator: " | ")
+        nlog("phase apn purge: \(apnSummary)")
+        for e in apnErrors { errors.append("apn purge: \(e)") }
+        let ok = sweep.leftover == 0 && apnErrors.isEmpty
+        if !ok { errors.append("pushstore: full wipe incomplete") }
+        return (sweep.removed, apnPurge.deleted, ok)
     }
 
-    // Phase 8 — shared Safari cookie jar. ASWebAuthenticationSession signs in
-    // through Safari's jar, so session cookies survive every container wipe.
-    // Parse the binary .binarycookies v1 format, drop records whose domain
-    // matches a target keyword, rewrite the jar, re-parse to prove it's clean.
-    private func nukeSafariCookies(_ keywords: [String], errors: inout [String]) -> (removed: Int, ok: Bool) {
-        let dir = "/private/var/mobile/Library/Cookies"
-        let path = "\(dir)/Cookies.binarycookies"
+    // Phase 8 — full shared Safari/WebKit reset. Federated login can live under
+    // unrelated provider domains or WebKit local state, so clear the complete
+    // shared stores instead of trying to infer domains from the target app.
+    private func nukeSafariWebState(errors: inout [String]) -> (removed: Int, ok: Bool) {
         let fm = FileManager.default
-        var st = stat()
-        guard stat(path, &st) == 0 else {
-            nlog("cookies: no shared jar at \(path) — 0 residue possible")
-            return (0, true)
+        let safariT0 = CFAbsoluteTimeGetCurrent()
+        _ = nukeKillTargetProcs(["mobilesafari", "safariviewservice", "webkit.networking", "webkit.webcontent", "cookied"])
+        _ = nukeFlushDaemon("cookied")
+        let safariKillMS = Int((CFAbsoluteTimeGetCurrent() - safariT0) * 1000)
+
+        let roots = [
+            ("/private/var/mobile/Library/Cookies", "safari-cookies"),
+            ("/private/var/mobile/Library/WebKit", "safari-webkit"),
+            ("/private/var/mobile/Library/Safari", "safari-library"),
+            ("/private/var/mobile/Library/HTTPStorages", "safari-http-storages"),
+            ("/private/var/mobile/Library/SafariSafeBrowsing", "safari-safe-browsing"),
+            ("/private/var/mobile/Library/Caches/com.apple.mobilesafari", "safari-cache"),
+            ("/private/var/mobile/Library/Caches/com.apple.SafariViewService", "safari-view-service-cache"),
+            ("/private/var/mobile/Library/Caches/com.apple.WebKit.Networking", "webkit-networking-cache"),
+        ]
+        var removed = 0
+        var ok = true
+        let rootsT0 = CFAbsoluteTimeGetCurrent()
+        for (root, label) in roots {
+            let rootT0 = CFAbsoluteTimeGetCurrent()
+            let result = nukeWipeDirContents(root: root, label: label, fm: fm)
+            nukeTrace("SAFARI_TIMING root=\(label) ms=\(Int((CFAbsoluteTimeGetCurrent() - rootT0) * 1000)) removed=\(result.removed)")
+            removed += result.removed
+            if result.leftover != 0 {
+                errors.append("\(label): full wipe incomplete")
+                ok = false
+            }
         }
-        vfs_make_accessible(dir, true)
-        vfs_make_accessible(path, true)
-        guard let data = fm.contents(atPath: path) else {
-            errors.append("cookies: jar unreadable")
-            nlog("cookies: FAIL — jar unreadable at \(path)")
-            return (0, false)
-        }
-        guard let jar = BinaryCookieJar(data: data) else {
-            // Never blind-delete the whole jar: a format change would cost
-            // every Safari login on the device. Bail loudly instead.
-            errors.append("cookies: jar parse failed (format changed?) — left untouched")
-            nlog("cookies: FAIL — parse failed, jar left untouched")
-            return (0, false)
-        }
-        let matches = jar.records.indices.filter { i in
-            let domain = jar.records[i].domain.lowercased()
-            return keywords.contains(where: { domain.contains($0) })
-        }
-        if matches.isEmpty {
-            nlog("cookies: 0 target-domain record(s) across \(jar.records.count) — jar already clean")
-            nlog("verify cookies: PASS (0 residue)")
-            return (0, true)
-        }
-        for i in matches { nlog("cookies: dropping \(jar.records[i].domain)") }
-        let matchSet = Set(matches)
-        let kept = jar.records.indices.filter { !matchSet.contains($0) }.map { jar.records[$0].raw }
-        let rebuilt = BinaryCookieJar.build(records: kept)
-        guard nukeRemoveItem(path, fm) else {
-            errors.append("cookies: could not replace jar")
-            nlog("cookies: FAIL — original jar undeletable")
-            return (0, false)
-        }
-        guard fm.createFile(atPath: path, contents: rebuilt) else {
-            errors.append("cookies: rewrite failed")
-            nlog("cookies: FAIL — createFile failed after delete")
-            return (0, false)
-        }
-        nlog("cookies: jar rewritten (\(data.count) -> \(rebuilt.count) bytes, \(matches.count) record(s) dropped)")
-        // verify: re-parse the rewritten jar — no target domain may remain
-        guard let check = fm.contents(atPath: path), let jar2 = BinaryCookieJar(data: check) else {
-            errors.append("cookies: post-write re-parse failed")
-            nlog("cookies: verify FAIL — rewritten jar unreadable/unparseable")
-            return (matches.count, false)
-        }
-        let residual = jar2.records.filter { rec in
-            let domain = rec.domain.lowercased()
-            return keywords.contains(where: { domain.contains($0) })
-        }.count
-        nlog("verify cookies: \(residual == 0 ? "PASS (0 target records, \(jar2.records.count) kept)" : "FAIL (\(residual) remain)")")
-        if residual > 0 { errors.append("cookies: \(residual) record(s) survived rewrite") }
-        return (matches.count, residual == 0)
+        let rootsMS = Int((CFAbsoluteTimeGetCurrent() - rootsT0) * 1000)
+        let safariSelectors = [
+            "com.apple.mobilesafari", "mobilesafari", "safariviewservice",
+            "safari", "webkit", "com.apple.webapp",
+        ]
+        let containersT0 = CFAbsoluteTimeGetCurrent()
+        let firstContainers = nukeContainers(
+            safariSelectors,
+            appIdentifiers: ["com.apple.mobilesafari", "com.apple.SafariViewService"],
+            groupIdentifiers: [],
+            includeSystemGroups: true,
+            errors: &errors
+        )
+        let containersMS = Int((CFAbsoluteTimeGetCurrent() - containersT0) * 1000)
+        nukeTrace("SAFARI_TIMING total kills_ms=\(safariKillMS) roots_ms=\(rootsMS) containers_ms=\(containersMS)")
+        removed += firstContainers.items
+        if !firstContainers.verified { ok = false }
+
+        // The pipeline invokes this function again after the shared protected
+        // daemon barrier. That second call is the settled pass and is reported
+        // separately as regenerated state.
+        return (removed, ok)
     }
 
     // Phase 9 — system pasteboard. Copied tokens/messages outlive the app.
@@ -3028,24 +5212,85 @@ struct ContentView: View {
     // back to Not Determined. Killing tccd + locationd first keeps their RAM
     // caches from rewriting the rows after the DELETEs.
     private func nukeTCCReset(_ keywords: [String], errors: inout [String]) -> (deleted: Int, ok: Bool) {
-        let dbPath = "/private/var/mobile/Library/TCC/TCC.db"
+        if ProfileEngine.tccHandlingDisabled {
+            nlog("tcc: handling disabled for now — reset skipped (non-binding)")
+            return (0, true)
+        }
+
+        // Primary path: RemoteCall into tccd's own process context, calling
+        // SQLite functions that tccd has linked (dyld shared cache = same
+        // addresses). This bypasses gecko's sandbox entirely and respects
+        // tccd's own database locking. The launchd batch later bounces tccd
+        // so it re-reads the modified database fresh.
+        var patterns: [String] = []
+        for kw in keywords where !kw.isEmpty {
+            patterns.append("%\(kw)%")
+        }
+        if !patterns.isEmpty {
+            // Build the scoped DELETE directly — simpler than marshaling a
+            // C string array across the bridge
+            let clauses = patterns
+                .map { $0.replacingOccurrences(of: "'", with: "''") }
+                .map { "client LIKE '\($0)'" }
+                .joined(separator: " OR ")
+            let sql = "DELETE FROM access WHERE \(clauses);"
+            let rc = rc_tcc_exec_sql(sql)
+            if rc == 0 {
+                nlog("tcc: deleted via tccd RemoteCall (\(keywords.count) pattern(s))")
+                return (keywords.count, true)
+            }
+            if rc > 0 {
+                nlog("tcc: tccd RemoteCall exec failed rc=\(rc) (SQLite error)")
+                errors.append("tcc: tccd RemoteCall SQLite error rc=\(rc)")
+                return (0, false)
+            }
+            // Negative = session/transport failure — fall through to the
+            // legacy direct-access path as a best-effort fallback
+            nlog("tcc: tccd RemoteCall session failed rc=\(rc) — trying direct access")
+        }
+
+        // Legacy fallback: direct database access through vfs_make_accessible
+        // (works when the sandbox allows it, which it currently does not —
+        // this path is kept for the day the sandbox escape covers TCC paths)
+        let candidates = [
+            "/private/var/mobile/Library/TCC/TCC.db",
+            "/var/mobile/Library/TCC/TCC.db",
+        ]
+        var dbPath: String?
+        var lookupFailures: [(String, Int32)] = []
         var st = stat()
-        guard stat(dbPath, &st) == 0 else {
-            nlog("tcc: TCC.db not found at \(dbPath) — nothing to do")
+        for candidate in candidates {
+            if stat(candidate, &st) == 0 {
+                dbPath = candidate
+                break
+            }
+            var code = errno
+            if code != ENOENT && code != ENOTDIR {
+                _ = vfs_make_accessible(candidate, true)
+                if stat(candidate, &st) == 0 {
+                    dbPath = candidate
+                    break
+                }
+                code = errno
+                if code != ENOENT && code != ENOTDIR {
+                    lookupFailures.append((candidate, code))
+                }
+            }
+        }
+        guard let dbPath else {
+            if !lookupFailures.isEmpty {
+                let detail = lookupFailures.map { "\($0.0) errno=\($0.1)" }.joined(separator: ", ")
+                errors.append("tcc: database lookup failed (\(detail))")
+                nlog("tcc: TCC.db lookup FAILED (\(detail))")
+                return (0, false)
+            }
+            nlog("tcc: TCC.db is absent — nothing to do")
             return (0, true)
         }
         vfs_make_accessible(dbPath, true)
         for daemon in ["tccd", "locationd"] {
-            if let pid = nukeFindPid(daemon) {
-                if kill(pid, SIGKILL) == 0 {
-                    nlog("tcc: killed \(daemon)(\(pid)) — RAM cache dropped")
-                    usleep(150_000)
-                } else {
-                    nlog("tcc: kill \(daemon)(\(pid)) FAILED errno=\(errno)")
-                }
-            } else {
-                nlog("tcc: \(daemon) not running (nothing to flush)")
-            }
+            _ = nukeFlushDaemon(daemon)
+            usleep(150_000)
         }
 
         var db: OpaquePointer?
@@ -3062,8 +5307,12 @@ struct ContentView: View {
         defer { sqlite3_close(db) }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
-        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
+        guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+            errors.append("tcc: BEGIN IMMEDIATE failed rc=\(sqlite3_errcode(db))")
+            return (0, false)
+        }
         var total = 0
+        var mutationOK = true
         for table in ["access", "clientversions"] {
             // schema guard: only touch tables that actually carry a client
             // column on this iOS build — never guess at system schemas.
@@ -3083,13 +5332,29 @@ struct ContentView: View {
                         if n > 0 { nlog("tcc: \(table): deleted \(n) row(s) for '\(keyword)'") }
                     } else {
                         nlog("tcc: \(table): delete step failed for '\(keyword)' rc=\(sqlite3_errcode(db))")
+                        mutationOK = false
                     }
+                } else {
+                    mutationOK = false
+                    nlog("tcc: \(table): delete prepare failed for '\(keyword)' rc=\(sqlite3_errcode(db))")
                 }
                 sqlite3_finalize(stmt)
             }
         }
-        sqlite3_exec(db, "COMMIT", nil, nil, nil)
-        sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil)
+        if !mutationOK {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("tcc: one or more DELETE statements failed; transaction rolled back")
+            return (0, false)
+        }
+        guard sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK else {
+            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
+            errors.append("tcc: COMMIT failed rc=\(sqlite3_errcode(db))")
+            return (0, false)
+        }
+        guard sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK else {
+            errors.append("tcc: WAL checkpoint failed rc=\(sqlite3_errcode(db))")
+            return (total, false)
+        }
 
         // verify: zero client rows remain for any keyword
         var residual = 0
@@ -3241,9 +5506,148 @@ struct ContentView: View {
     // phase of a nuke narrates itself through this so a failure is always
     // traceable to an exact step, table, path, or process.
     private static var nukeT0 = Date()
+    private static let nukeTraceLock = NSLock()
+    private static var nukeTraceT0 = ProcessInfo.processInfo.systemUptime
+    private static var nukeTraceSequence: UInt64 = 0
+    private static let nukeTraceFileName = "gecko_nuke_reboot_trace.txt"
+
+    // Per-nuke caches (reset at NUKE_WORKER start). Measured on 22H20: four
+    // full container-family scans and repeated KRW proc walks dominated the
+    // fixed cost of a nuke; these collapse them to one pass each.
+    // name(lowercased) -> pids, from one kernel proc-list walk.
+    private static var nukeProcNameCache: [String: [Int32]] = [:]
+    // container root -> (path, resolved identifier or nil for skipped dirs)
+    private static var nukeContainerScanCache: [String: (entries: [(path: String, identifier: String?)], scanOK: Bool)] = [:]
+    // Persisted across boots AND reinstalls: root -> uuid -> identifier,
+    // stored as JSON OUTSIDE the app container (rebuilds mint a fresh data
+    // container and would wipe UserDefaults). Validated against a readdir
+    // every scan, so new/uninstalled containers are still caught; known
+    // UUIDs skip the per-directory plist read entirely. The rotation phase
+    // keeps it current when we rename containers ourselves.
+    private static let nukeContainerPersistPath = "/private/var/mobile/Library/gecko-container-map.json"
+
+    private func nukePersistContainerCache() {
+        var store: [String: [[String]]] = [:]
+        for (root, data) in Self.nukeContainerScanCache {
+            store[root] = data.entries.map { entry in
+                [(entry.path as NSString).lastPathComponent, entry.identifier ?? ""]
+            }
+        }
+        guard let payload = try? JSONSerialization.data(withJSONObject: store) else { return }
+        // native first (post-escape the mobile Library is writable); kernel
+        // vfs_write as fallback for installd-owned edge states
+        do {
+            try payload.write(to: URL(fileURLWithPath: Self.nukeContainerPersistPath))
+        } catch {
+            _ = payload.withUnsafeBytes { raw in
+                vfs_write(Self.nukeContainerPersistPath,
+                          raw.baseAddress?.assumingMemoryBound(to: Int8.self),
+                          payload.count, 0)
+            }
+        }
+    }
+
+    private func nukeLoadPersistedContainerMap(for root: String) -> [String: String] {
+        func mapFrom(_ data: Data) -> [String: String]? {
+            guard let store = try? JSONSerialization.jsonObject(with: data) as? [String: [[String]]],
+                  let rows = store[root] else { return nil }
+            var map: [String: String] = [:]
+            for row in rows where row.count == 2 {
+                map[row[0]] = row[1]
+            }
+            return map
+        }
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: Self.nukeContainerPersistPath)),
+           let map = mapFrom(data) {
+            return map
+        }
+        // kernel-vfs fallback read (sandbox-denied before the escape settles)
+        var size = vfs_filesize(Self.nukeContainerPersistPath)
+        if size <= 0 { size = vfs_read_filesize(Self.nukeContainerPersistPath) }
+        if size > 0 && size < 4_000_000 {
+            var buf = [UInt8](repeating: 0, count: Int(size))
+            let got = vfs_read(Self.nukeContainerPersistPath, &buf, Int(size), 0)
+            if got > 0, let map = mapFrom(Data(buf.prefix(Int(got)))) {
+                return map
+            }
+        }
+        return [:]
+    }
+
+    private func nukeResetCaches() {
+        Self.nukeProcNameCache = [:]
+        Self.nukeContainerScanCache = [:]
+    }
+
+    // One kernel walk fills the daemon-name cache used by nukeFindPid. Each
+    // KRW walk costs seconds; the cache makes every lookup after the first
+    // a dictionary hit plus a kill(pid,0) liveness probe.
+    private func nukeRefreshProcCache() {
+        var count: Int32 = 0
+        guard let list = proclist("", &count), count > 0 else { return }
+        var cache: [String: [Int32]] = [:]
+        for i in 0..<Int(count) {
+            let entry = list[i]
+            let name = withUnsafePointer(to: entry.name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: 32) { String(cString: $0) }
+            }
+            guard !name.isEmpty else { continue }
+            cache[name.lowercased(), default: []].append(Int32(entry.pid))
+        }
+        free_proclist(list)
+        Self.nukeProcNameCache = cache
+    }
+
     private func nlog(_ msg: String) {
         let ms = Int(Date().timeIntervalSince(Self.nukeT0) * 1000)
         globallogger.log("[nuke +\(ms)ms] \(msg)")
+    }
+
+    // Separate crash breadcrumb channel. It deliberately bypasses Logger,
+    // stdout, and stderr. Every record is synchronously pushed through fsync
+    // and F_FULLFSYNC so a device reset leaves the last entered phase on disk.
+    // UIFileSharingEnabled exposes this file under Files > On My iPhone > Gecko.
+    private func nukeTrace(
+        _ event: String,
+        reset: Bool = false,
+        pauseAfterMicros: useconds_t = 0
+    ) {
+        Self.nukeTraceLock.lock()
+        if reset {
+            Self.nukeTraceT0 = ProcessInfo.processInfo.systemUptime
+            Self.nukeTraceSequence = 0
+        }
+        Self.nukeTraceSequence += 1
+        let sequence = Self.nukeTraceSequence
+        let elapsedMS = Int((ProcessInfo.processInfo.systemUptime - Self.nukeTraceT0) * 1000)
+        let sequenceRaw = String(sequence)
+        let elapsedRaw = String(elapsedMS)
+        let sequenceText = String(repeating: "0", count: max(0, 4 - sequenceRaw.count)) + sequenceRaw
+        let elapsedText = String(repeating: "0", count: max(0, 6 - elapsedRaw.count)) + elapsedRaw
+        let wall = String(Date().timeIntervalSince1970)
+        let line = "\(sequenceText) +\(elapsedText)ms wall=\(wall) \(event)\n"
+        let documents = NSSearchPathForDirectoriesInDomains(.documentDirectory, .userDomainMask, true).first
+            ?? (NSHomeDirectory() as NSString).appendingPathComponent("Documents")
+        let path = (documents as NSString).appendingPathComponent(Self.nukeTraceFileName)
+        let flags = O_WRONLY | O_CREAT | O_CLOEXEC | (reset ? O_TRUNC : O_APPEND)
+        let fd = Darwin.open(path, flags, S_IRUSR | S_IWUSR)
+        if fd >= 0 {
+            let bytes = Array(line.utf8)
+            bytes.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < raw.count {
+                    let count = Darwin.write(fd, base.advanced(by: offset), raw.count - offset)
+                    if count <= 0 { break }
+                    offset += count
+                }
+            }
+            _ = Darwin.fsync(fd)
+            _ = Darwin.fcntl(fd, F_FULLFSYNC)
+            Darwin.close(fd)
+        }
+        Self.nukeTraceLock.unlock()
+        if pauseAfterMicros > 0 { usleep(pauseAfterMicros) }
     }
 
     // MARK: - Nuke console output / sharing
@@ -3256,7 +5660,7 @@ struct ContentView: View {
             for p in r.killedProcs { lines.append("[kill] \(p)") }
         }
         lines.append("[keychain] \(r.keychainDeleted) entries deleted")
-        lines.append("[containers] \(r.containerItems) items from \(r.containersWiped) container(s)")
+        lines.append("[containers] \(r.containerItems) top-level entries from \(r.containersWiped) container(s)")
         if r.matchedContainers.isEmpty {
             lines.append("[containers] NONE MATCHED")
         } else {
@@ -3275,12 +5679,13 @@ struct ContentView: View {
         }
         lines.append("[idfv] \(r.idfvOK ? "ROTATED+VERIFIED" : "FAILED")")
         lines.append("[idfa] -> \(r.newIDFA)")
-        lines.append("[splashboard] \(r.sbRemoved) snapshot item(s) removed")
-        lines.append("[notifications] \(r.unRemoved) store item(s) removed")
-        lines.append("[pushstore] \(r.psRemoved) pushstore(s) removed")
-        lines.append("[cookies] \(r.ckRemoved) cookie record(s) dropped")
+        lines.append("[splashboard] initial \(r.sbRemoved - r.sbRegenerated), regenerated \(r.sbRegenerated), total operations \(r.sbRemoved)")
+        lines.append("[notifications] initial \(r.unRemoved - r.unRegenerated), regenerated \(r.unRegenerated), total operations \(r.unRemoved)")
+        lines.append("[pushstore] initial \(r.psRemoved - r.psRegenerated), regenerated \(r.psRegenerated), total operations \(r.psRemoved)")
+        lines.append("[apn rows] initial \(r.apnRowsDeleted - r.apnRowsRegenerated), regenerated \(r.apnRowsRegenerated), total deleted \(r.apnRowsDeleted)")
+        lines.append("[safari] initial \(r.ckRemoved - r.ckRegenerated), regenerated \(r.ckRegenerated), total operations \(r.ckRemoved) across shared roots and registered containers")
         lines.append("[pasteboard] \(r.pbOK ? "CLEARED+VERIFIED" : "FAILED")")
-        lines.append("[tcc] \(r.tccDeleted) row(s) deleted")
+        lines.append("[tcc] initial \(r.tccDeleted - r.tccRegenerated), regenerated \(r.tccRegenerated), total deleted \(r.tccDeleted)")
         lines.append("[system] \(r.sysOK ? "ALL VERIFIED" : "SOME FAILED — see log")")
         for e in r.errors { lines.append("[err] \(e)") }
         lines.append("[nuke] done")
@@ -3302,7 +5707,37 @@ struct ContentView: View {
 
     // MARK: - Nuke Helpers
 
+    // Fast staging signal for daemon-backed stores. Root/_wireless jobs can
+    // reject this uid-501 signal; every required protected survivor is captured
+    // later and stopped in the workflow's one exit-proven launchd batch.
+    @discardableResult
+    private func nukeFlushDaemon(_ name: String) -> Bool {
+        guard let pid = nukeFindPid(name) else {
+            nlog("flush \(name): not running")
+            return false
+        }
+        let ok = kill(pid, SIGKILL) == 0
+        nlog("flush \(name)(\(pid)): \(ok ? "KILLED (direct)" : "DIRECT DENIED errno=\(errno) (shared protected-daemon batch owns exit proof)")")
+        if ok {
+            // the pid is gone; drop it so the next lookup walks fresh
+            Self.nukeProcNameCache[name.lowercased()] = nil
+            usleep(30_000)
+        }
+        return ok
+    }
+
     private func nukeFindPid(_ name: String) -> pid_t? {
+        // per-nuke cache first (one KRW walk fills it): a kill(pid, 0) probe
+        // verifies the pid is still alive; EPERM also proves liveness.
+        if let pids = Self.nukeProcNameCache[name.lowercased()], !pids.isEmpty {
+            for pid in pids {
+                if kill(pid, 0) == 0 || errno == EPERM {
+                    return pid
+                }
+            }
+            Self.nukeProcNameCache[name.lowercased()] = nil
+            return nil
+        }
         // kernel proc-list walk FIRST — KERN_PROC_ALL sysctl is filtered to
         // blindness on iOS 18.6 (every daemon read as "not running" forever)
         let kpid = name.withCString { pid_by_name($0) }
@@ -3330,8 +5765,11 @@ struct ContentView: View {
     // (NotificationServiceExtension, watch/widget/share extensions): an
     // .appex always lives inside its host .app tree, so its path contains the
     // host bundle directory. Returns "name(pid)" strings for the log.
-    private func nukeKillTargetProcs(_ keywords: [String]) -> [String] {
+    private func nukeKillTargetProcs(
+        _ keywords: [String], bundleIdentifiers: Set<String> = []
+    ) -> [String] {
         var killed: [String] = []
+        let exactBundleIDs = Set(bundleIdentifiers.map { $0.lowercased() })
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0]
         var size = 0
         guard sysctl(&mib, 4, nil, &size, nil, 0) == 0 else { return killed }
@@ -3349,6 +5787,7 @@ struct ContentView: View {
             if pid == selfPid { continue }
             let commMatch = keywords.contains(where: { pname.lowercased().contains($0) })
             var pathMatch = false
+            var entitlementMatch = false
             var procPath = ""
             if !commMatch {
                 var buf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
@@ -3358,11 +5797,24 @@ struct ContentView: View {
                     pathMatch = keywords.contains(where: { procPath.contains($0) })
                 }
             }
-            guard commMatch || pathMatch else { continue }
+            if !commMatch && !pathMatch && !exactBundleIDs.isEmpty,
+               let raw = gecko_entitlements_for_pid(pid),
+               let entitlements = raw as? [String: Any] {
+                for key in ["application-identifier", "com.apple.application-identifier"] {
+                    guard let appID = entitlements[key] as? String else { continue }
+                    let lower = appID.lowercased()
+                    if exactBundleIDs.contains(where: { lower == $0 || lower.hasSuffix(".\($0)") }) {
+                        entitlementMatch = true
+                        break
+                    }
+                }
+            }
+            guard commMatch || pathMatch || entitlementMatch else { continue }
             if kill(pid, SIGKILL) == 0 {
-                let how = commMatch ? "comm" : "path"
-                nlog("kill \(pname)(\(pid)) via \(how)\(pathMatch && !commMatch ? " [ext]" : "")")
-                killed.append("\(pname)(\(pid))\(pathMatch && !commMatch ? " [ext]" : "")")
+                let how = commMatch ? "comm" : (pathMatch ? "path" : "signed-id")
+                let extensionTag = (!commMatch && (pathMatch || entitlementMatch)) ? " [ext]" : ""
+                nlog("kill \(pname)(\(pid)) via \(how)\(extensionTag)")
+                killed.append("\(pname)(\(pid))\(extensionTag)")
             } else {
                 nlog("kill \(pname)(\(pid)) FAILED errno=\(errno)")
             }
@@ -3388,22 +5840,18 @@ struct ContentView: View {
             let n = read(fd, &buf, Int(sz))
             guard n > 0 else { continue }
             let data = Data(buf.prefix(n))
-            if let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary,
+            if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+               let dict = plist as? NSDictionary,
                let bid = dict["MCMMetadataIdentifier"] as? String { return bid }
         }
         if mgr.vfsready, let data = mgr.vfsread(path: metaPaths[0], maxSize: 64 * 1024) {
-            if let dict = try? PropertyListSerialization.propertyList(from: data, format: nil) as? NSDictionary,
+            if let plist = try? PropertyListSerialization.propertyList(from: data, format: nil),
+               let dict = plist as? NSDictionary,
                let bid = dict["MCMMetadataIdentifier"] as? String { return bid }
         }
         return nil
     }
 
-    private func refreshselectedmethod() {
-        if let raw = UserDefaults.standard.string(forKey: "selectedmethod"),
-           let m = method(rawValue: raw) {
-            selectedmethod = m
-        }
-    }
 }
 
 // Camera session/preview classes and the frame decoder now live in

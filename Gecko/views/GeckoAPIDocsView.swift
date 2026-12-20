@@ -40,6 +40,13 @@ struct GeckoAPIDocsView: View {
                 Text("Open http://<your-iPhone-IP>:\(server.port)/ping from another device on the same Wi-Fi, or http://localhost:\(server.port) on-device. Gecko has no licence gate.")
             }
 
+            Section("LARA research API") {
+                LabeledContent("Port", value: "8765")
+                Text("Runs separately from the Device API. Requires the X-Gecko-Token header except for GET /health. See HTTP_ENDPOINT.md for the full route list.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             Section("Endpoints") {
                 ForEach(endpoints, id: \.0) { path, description in
                     VStack(alignment: .leading, spacing: 3) {

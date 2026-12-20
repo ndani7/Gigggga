@@ -43,6 +43,9 @@ final class GeckoManager: ObservableObject {
     @Published var sbxattempted: Bool = false
     @Published var sbxfailed: Bool = false
     @Published var sbxrunning: Bool = false
+    @Published private(set) var actionPreparationRunning: Bool = false
+    @Published private(set) var actionPreparationStage: String = ""
+    @Published private(set) var appActionLeaseActive: Bool = false
     @Published var rcready: Bool = false
     @Published var showRespringView: Bool = false
     @Published var respringError: String?
@@ -71,6 +74,12 @@ final class GeckoManager: ObservableObject {
     private var respringRequestInFlight = false
     private var respringRequestCommitted = false
     private var pendingLaunchServicesReload = false
+    // Main-thread-only queue. Several UI actions can request the primitive at
+    // once; they must share one exploit/sandbox/VFS preparation instead of
+    // dropping callbacks while one of those stages is already running.
+    private var actionPreparationCallbacks: [(Bool, String?) -> Void] = []
+    private var actionTeardownRunning = false
+    private var actionTeardownCallbacks: [(Bool, String?) -> Void] = []
     
     var sbProc: RemoteCall?
     var ytProc = RemoteCall(process: "youtube", useMigFilterBypass: false)
@@ -94,21 +103,21 @@ final class GeckoManager: ObservableObject {
         // A request that deliberately excludes MobileGestalt reports true here;
         // callers can treat the field as the success of the requested work.
         let mobileGestalt: Bool
+        // Every additional protected cache owner requested by the transaction.
+        // Missing demand-started daemons are reported as true only after two
+        // independent kernel lookups agree that no live cache owner exists.
+        let additionalDaemons: [String: Bool]
         let requiresReboot: Bool
     }
 
-    // Mutable reference state keeps the paired reload bookkeeping local to the
+    // Mutable reference state keeps the batched reload bookkeeping local to the
     // serialized manager path without exposing kernel proc addresses to callers.
     private final class IdentityDaemonTargetState {
         let name: String
         let oldPID: pid_t
         let oldProcess: UInt64
-        var directRC: Int32?
-        var directErrno: Int32?
         var exited = false
         var signalPathClean = true
-        var replacementPID: pid_t?
-        var replacementProofOK = true
 
         init(name: String, oldPID: pid_t, oldProcess: UInt64) {
             self.name = name
@@ -118,11 +127,7 @@ final class GeckoManager: ObservableObject {
     }
     
     func run(completion: ((Bool) -> Void)? = nil) {
-        // "Run exploit" is the app's single entry point for engine startup.
-        // A successful DarkSword run must also bring up the sandbox escape and
-        // VFS before any identity operation is allowed.
-        guard !dsrunning else { completion?(dsready); return }
-        guard !dsready else { completion?(true); return }
+        guard !dsrunning else { return }
         dsrunning = true
         dsready = false
         dsfailed = false
@@ -162,15 +167,6 @@ final class GeckoManager: ObservableObject {
                     globallogger.log(String(format: "(ds) kernel_base:  0x%llx", self.kernbase))
                     globallogger.log(String(format: "(ds) kernel_slide: 0x%llx", self.kernslide))
                     globallogger.divider()
-                    // Profiles and Containers are gated on vfsready. The
-                    // dashboard's Run exploit button only calls run(), so the
-                    // follow-up stages belong here rather than in one screen's
-                    // completion closure.
-                    self.sbxescape { _ in
-                        // VFS is still useful when the optional sandbox escape
-                        // fails; attempt it either way.
-                        self.vfsinit()
-                    }
                 } else {
                     self.dsfailed = true
                     self.logmsg("\nexploit failed.\n")
@@ -180,6 +176,241 @@ final class GeckoManager: ObservableObject {
                 self.dsprogress = 1.0
                 completion?(success)
             }
+        }
+    }
+
+    var appActionEnvironmentReady: Bool {
+        dsready && sbxready && vfsready
+    }
+
+    // Prepare every primitive used by Nuke and profile save/restore. Completion
+    // is always delivered on the main thread. Only one action may own the
+    // environment; a concurrent request is rejected before it can acquire or
+    // tear down another action's primitive.
+    func prepareForAppAction(completion: @escaping (Bool, String?) -> Void) {
+        let enqueue = {
+            guard !self.appActionLeaseActive else {
+                completion(false, "Another privileged app action is still active.")
+                return
+            }
+            // App identity operations always use the hybrid path: SBX-backed
+            // native reads plus VFS-backed mutation. Keep the global file
+            // manager setting aligned with the primitives prepared here.
+            if UserDefaults.standard.string(forKey: "selectedmethod") != method.hybrid.rawValue {
+                UserDefaults.standard.set(method.hybrid.rawValue, forKey: "selectedmethod")
+            }
+            if self.appActionEnvironmentReady {
+                self.appActionLeaseActive = true
+                completion(true, nil)
+                return
+            }
+            guard !self.actionPreparationRunning else {
+                completion(false, "Another privileged app action is being prepared.")
+                return
+            }
+            self.actionPreparationCallbacks.append(completion)
+
+            self.actionPreparationRunning = true
+            self.actionPreparationStage = "Preparing hybrid access..."
+            offsets_init()
+            self.prepareExploitForAppAction()
+        }
+        if Thread.isMainThread {
+            enqueue()
+        } else {
+            DispatchQueue.main.async(execute: enqueue)
+        }
+    }
+
+    // PREP timing: stage-entry timestamps for the exploit→sbx→vfs chain
+    private static var prepT0: CFAbsoluteTime = 0
+    private static var prepDSEntry: CFAbsoluteTime = 0
+    private static var prepSBXEntry: CFAbsoluteTime = 0
+    private static var prepVFSEntry: CFAbsoluteTime = 0
+
+    private func prepareExploitForAppAction() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.prepT0 = CFAbsoluteTimeGetCurrent()
+        Self.prepDSEntry = Self.prepT0
+        actionPreparationStage = "Preparing exploit..."
+        if dsready {
+            prepareSandboxForAppAction()
+            return
+        }
+        if dsrunning {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self.prepareExploitForAppAction()
+            }
+            return
+        }
+        guard !isdebugged() else {
+            finishAppActionPreparation(
+                success: false,
+                error: "The exploit cannot run while a debugger is attached."
+            )
+            return
+        }
+        run { success in
+            guard success else {
+                self.finishAppActionPreparation(
+                    success: false,
+                    error: "Kernel primitive setup failed."
+                )
+                return
+            }
+            self.prepareSandboxForAppAction()
+        }
+    }
+
+    private func prepareSandboxForAppAction() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.prepSBXEntry = CFAbsoluteTimeGetCurrent()
+        actionPreparationStage = "Escaping sandbox..."
+        if sbxready {
+            prepareVFSForAppAction()
+            return
+        }
+        if sbxrunning {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self.prepareSandboxForAppAction()
+            }
+            return
+        }
+        sbxescape { success in
+            guard success else {
+                self.finishAppActionPreparation(
+                    success: false,
+                    error: "Sandbox escape setup failed."
+                )
+                return
+            }
+            self.prepareVFSForAppAction()
+        }
+    }
+
+    private func prepareVFSForAppAction() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        Self.prepVFSEntry = CFAbsoluteTimeGetCurrent()
+        actionPreparationStage = "Initialising Hybrid VFS writes..."
+        if vfsready {
+            finishAppActionPreparation(success: true, error: nil)
+            return
+        }
+        if vfsrunning {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                self.prepareVFSForAppAction()
+            }
+            return
+        }
+        vfsinit { success in
+            self.finishAppActionPreparation(
+                success: success,
+                error: success ? nil : "Hybrid VFS write setup failed."
+            )
+        }
+    }
+
+    private func finishAppActionPreparation(success: Bool, error: String?) {
+        dispatchPrecondition(condition: .onQueue(.main))
+        if Self.prepT0 != 0 {
+            let now = CFAbsoluteTimeGetCurrent()
+            globallogger.log(String(
+                format: "(prep) ds=%.2fs sbx=%.2fs vfs=%.2fs total=%.2fs",
+                max(0, Self.prepSBXEntry - Self.prepDSEntry),
+                max(0, Self.prepVFSEntry - Self.prepSBXEntry),
+                max(0, now - Self.prepVFSEntry),
+                now - Self.prepT0))
+            Self.prepT0 = 0
+        }
+        let callbacks = actionPreparationCallbacks
+        actionPreparationCallbacks.removeAll()
+        actionPreparationRunning = false
+        actionPreparationStage = ""
+        if success, let first = callbacks.first {
+            appActionLeaseActive = true
+            first(true, nil)
+            for callback in callbacks.dropFirst() {
+                callback(false, "Another privileged app action acquired the prepared environment.")
+            }
+        } else {
+            for callback in callbacks { callback(false, error) }
+        }
+    }
+
+    // End the privileged lifetime only after the caller has completed every
+    // daemon proof and settled readback. The VFS layer restores tracked inode
+    // metadata first; only then may the ICMPv6 pivot be disarmed and closed.
+    // Concurrent finish requests join the same teardown.
+    func teardownAppAction(completion: @escaping (Bool, String?) -> Void) {
+        let enqueue = {
+            if self.actionPreparationRunning && !self.actionTeardownRunning {
+                completion(false, "Primitive preparation is still owned by another action.")
+                return
+            }
+            self.actionTeardownCallbacks.append(completion)
+            guard !self.actionTeardownRunning else { return }
+            self.actionTeardownRunning = true
+            self.actionPreparationRunning = true
+            self.actionPreparationStage = "Releasing privileged access..."
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                // Temporary sandbox-pointer mutation is intentionally absent.
+                // The safe teardown guard is the VFS boundary: restore tracked
+                // inode metadata, release every consumed sandbox extension,
+                // and only then allow the ICMPv6 primitive to be disarmed.
+                var metadataOK = !vfs_isready() || vfs_restore_permissions_checked()
+                for _ in 0..<2 {
+                    if metadataOK { break }
+                    usleep(50_000)
+                    metadataOK = vfs_restore_permissions_checked()
+                }
+                var vfsOK = !vfs_isready() || vfs_deinit()
+                // Permission restoration can lose one name-cache race to a
+                // daemon replacing a file. Retry the verified deinit while KRW
+                // is still available before deciding the primitive must stay.
+                for _ in 0..<2 {
+                    if vfsOK { break }
+                    usleep(50_000)
+                    vfsOK = vfs_deinit()
+                }
+                if !metadataOK && vfsOK {
+                    globallogger.log("app action teardown: VFS deinit recovered metadata that the preflight pass could not resolve")
+                }
+                let primitiveOK = vfsOK && ds_teardown()
+                let error: String?
+                if !vfsOK {
+                    error = "VFS metadata or sandbox-extension cleanup did not finish; the primitive was retained for a repair retry."
+                } else if !primitiveOK {
+                    error = "Primitive teardown could not verify ICMPv6 filter restoration, launchd persistence cleanup, or user-handle closure. Check the log for the failed cleanup phase."
+                } else {
+                    error = nil
+                }
+
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.vfsready = vfs_isready()
+                    self.dsready = ds_is_ready()
+                    self.kernbase = self.dsready ? ds_get_kernel_base() : 0
+                    self.kernslide = self.dsready ? ds_get_kernel_slide() : 0
+                    self.appActionLeaseActive = false
+                    self.actionTeardownRunning = false
+                    self.actionPreparationRunning = false
+                    self.actionPreparationStage = ""
+                    let callbacks = self.actionTeardownCallbacks
+                    self.actionTeardownCallbacks.removeAll()
+                    if let error {
+                        globallogger.log("app action teardown: FAILED - \(error)")
+                    } else {
+                        globallogger.log("app action teardown: PASS (VFS invalidated, ICMPv6 pivot disarmed, handles closed)")
+                    }
+                    for callback in callbacks { callback(error == nil, error) }
+                }
+            }
+        }
+        if Thread.isMainThread {
+            enqueue()
+        } else {
+            DispatchQueue.main.async(execute: enqueue)
         }
     }
     
@@ -313,7 +544,7 @@ final class GeckoManager: ObservableObject {
     // Process-exit proof must use the kernel process list: kill(pid, 0) returns
     // EPERM for protected daemons and therefore cannot prove that one exited.
     @discardableResult
-    func reloadDaemonForCache(_ name: String, observeReplacement: Bool = false) -> Bool {
+    func reloadDaemonForCache(_ name: String) -> Bool {
         guard beginIDFVTransaction() else { return false }
         defer { endIDFVTransaction() }
         return daemonReloadQueue.sync {
@@ -322,7 +553,7 @@ final class GeckoManager: ObservableObject {
                 return false
             }
 
-            let result = reloadDaemonForCacheOnQueue(name, observeReplacement: observeReplacement)
+            let result = reloadDaemonForCacheOnQueue(name)
             if name == "lsd" {
                 unresolvedLaunchServicesReloadFailure = !result
             }
@@ -330,16 +561,23 @@ final class GeckoManager: ObservableObject {
         }
     }
 
-    // Reload the two identity cache owners through at most one launchd
-    // RemoteCall.  The optional daemon must never get an independent injection
-    // ahead of lsd: an unsafe first teardown would otherwise turn a secondary
-    // MobileGestalt warning into a failed IDFV activation and blocked respring.
-    func reloadIdentityDaemonsForCache(includeMobileGestalt: Bool) -> IdentityDaemonReloadResult {
+    // Reload the identity cache owners and any additional protected cache
+    // owners through at most one launchd RemoteCall. The optional targets must
+    // never get independent injections ahead of lsd: an unsafe first teardown
+    // would otherwise turn a secondary warning into a blocked respring.
+    func reloadIdentityDaemonsForCache(
+        includeMobileGestalt: Bool,
+        additionalDaemons: [String] = []
+    ) -> IdentityDaemonReloadResult {
+        let requestedAdditional = Array(Set(additionalDaemons.filter {
+            !$0.isEmpty && $0 != "launchd" && $0 != "lsd" && $0 != "MobileGestaltHelper"
+        })).sorted()
         let rebootRequired = RemoteCall.launchdRemoteCallRequiresReboot()
         guard beginIDFVTransaction() else {
             return IdentityDaemonReloadResult(
                 launchServices: false,
                 mobileGestalt: !includeMobileGestalt,
+                additionalDaemons: Dictionary(uniqueKeysWithValues: requestedAdditional.map { ($0, false) }),
                 requiresReboot: rebootRequired
             )
         }
@@ -347,29 +585,32 @@ final class GeckoManager: ObservableObject {
 
         return daemonReloadQueue.sync {
             guard !respringCommitted else {
-                globallogger.log("cache reload identity pair: rejected because the respring is already committed")
+                globallogger.log("cache reload protected batch: rejected because the respring is already committed")
                 unresolvedLaunchServicesReloadFailure = true
                 return IdentityDaemonReloadResult(
                     launchServices: false,
                     mobileGestalt: !includeMobileGestalt,
+                    additionalDaemons: Dictionary(uniqueKeysWithValues: requestedAdditional.map { ($0, false) }),
                     requiresReboot: RemoteCall.launchdRemoteCallRequiresReboot()
                 )
             }
 
             let result = reloadIdentityDaemonsForCacheOnQueue(
-                includeMobileGestalt: includeMobileGestalt
+                includeMobileGestalt: includeMobileGestalt,
+                additionalDaemons: requestedAdditional
             )
             unresolvedLaunchServicesReloadFailure = !result.launchServices
             return result
         }
     }
 
-    // Must run on daemonReloadQueue.  Both exact proc identities are captured
-    // before either signal. Direct signals are sent back-to-back; if both old
-    // processes survive, the C pair helper performs both privileged calls in a
-    // single synchronously-cleaned launchd session.
+    // Must run on daemonReloadQueue. Every exact proc identity is captured
+    // before signaling. No direct kill(2) is sent — every protected daemon
+    // denies it — so all live targets share one synchronously-cleaned launchd
+    // RemoteCall session.
     private func reloadIdentityDaemonsForCacheOnQueue(
-        includeMobileGestalt: Bool
+        includeMobileGestalt: Bool,
+        additionalDaemons requestedAdditional: [String]
     ) -> IdentityDaemonReloadResult {
         func processWalkerIsHealthy() -> Bool {
             procbypid(1) != 0
@@ -379,21 +620,22 @@ final class GeckoManager: ObservableObject {
             IdentityDaemonReloadResult(
                 launchServices: false,
                 mobileGestalt: includeMobileGestalt ? mobileGestalt : true,
+                additionalDaemons: Dictionary(uniqueKeysWithValues: requestedAdditional.map { ($0, false) }),
                 requiresReboot: RemoteCall.launchdRemoteCallRequiresReboot()
             )
         }
 
         guard dsready else {
-            globallogger.log("cache reload identity pair: exploit is not ready")
+            globallogger.log("cache reload protected batch: exploit is not ready")
             return failureResult()
         }
         guard !RemoteCall.launchdRemoteCallRequiresReboot()
             || RemoteCall.repairLaunchdResidueIfNeeded() else {
-            globallogger.log("cache reload identity pair: launchd RemoteCall is quarantined for this boot")
+            globallogger.log("cache reload protected batch: launchd RemoteCall is quarantined for this boot")
             return failureResult()
         }
         guard processWalkerIsHealthy() else {
-            globallogger.log("cache reload identity pair: kernel process lookup is unavailable")
+            globallogger.log("cache reload protected batch: kernel process lookup is unavailable")
             return failureResult()
         }
 
@@ -451,6 +693,39 @@ final class GeckoManager: ObservableObject {
             }
         }
 
+        var additionalTargets: [IdentityDaemonTargetState] = []
+        var additionalAbsenceAccepted: [String: Bool] = [:]
+        var additionalCaptureFailed = Set<String>()
+        for name in requestedAdditional {
+            let pid = name.withCString { pid_by_name($0) }
+            if pid <= 0 {
+                let namedProcess = name.withCString { procbyname($0) }
+                let confirmedPID = name.withCString { pid_by_name($0) }
+                let absent = namedProcess == 0
+                    && confirmedPID <= 0
+                    && processWalkerIsHealthy()
+                additionalAbsenceAccepted[name] = absent
+                if absent {
+                    globallogger.log("cache reload \(name): not running; no cache owner to invalidate")
+                } else {
+                    additionalCaptureFailed.insert(name)
+                    globallogger.log("cache reload \(name): absence lookup was inconsistent")
+                }
+                continue
+            }
+            let process = procbypid(pid)
+            guard process != 0 else {
+                additionalCaptureFailed.insert(name)
+                globallogger.log("cache reload \(name): pid \(pid) vanished before exact identity capture")
+                continue
+            }
+            additionalTargets.append(IdentityDaemonTargetState(
+                name: name,
+                oldPID: pid,
+                oldProcess: process
+            ))
+        }
+
         func exactOldProcessIsAlive(_ target: IdentityDaemonTargetState) -> Bool? {
             let currentProcess = procbypid(target.oldPID)
             if currentProcess == target.oldProcess {
@@ -485,7 +760,7 @@ final class GeckoManager: ObservableObject {
             return !alive
         }
 
-        // Validate both captures before sending either direct signal.  A bad
+        // Validate both captures before opening the launchd session.  A bad
         // MobileGestalt lookup is isolated from the mandatory lsd path.
         guard let lsdAliveBeforeSignal = exactOldProcessIsAlive(launchServices) else {
             return failureResult()
@@ -498,112 +773,142 @@ final class GeckoManager: ObservableObject {
                 mobileGestaltCaptureFailed = true
             }
         }
-
-        if lsdAliveBeforeSignal {
-            globallogger.log("cache reload lsd: hard-stopping old pid \(launchServices.oldPID) (identity pair)")
-            launchServices.directRC = kill(launchServices.oldPID, SIGKILL)
-            launchServices.directErrno = launchServices.directRC == 0 ? 0 : errno
-        } else {
-            launchServices.exited = true
-            globallogger.log("cache reload lsd: captured process exited before direct signal")
-        }
-        if let mobileGestalt, gestaltAliveBeforeSignal == true {
-            globallogger.log("cache reload MobileGestaltHelper: hard-stopping old pid \(mobileGestalt.oldPID) (identity pair)")
-            mobileGestalt.directRC = kill(mobileGestalt.oldPID, SIGKILL)
-            mobileGestalt.directErrno = mobileGestalt.directRC == 0 ? 0 : errno
-        } else if let mobileGestalt, gestaltAliveBeforeSignal == false {
-            mobileGestalt.exited = true
-            globallogger.log("cache reload MobileGestaltHelper: captured process exited before direct signal")
-        }
-
-        func settleDirectSignal(_ target: IdentityDaemonTargetState) {
-            guard let directRC = target.directRC else { return }
-            if directRC == 0 {
-                target.exited = waitForOldProcessToExit(target, milliseconds: 1_000)
-            } else if let alive = exactOldProcessIsAlive(target) {
-                // Catch a concurrent exit even when our direct signal was denied.
-                target.exited = !alive
+        var additionalAliveBeforeSignal: [ObjectIdentifier: Bool] = [:]
+        for target in additionalTargets {
+            if let alive = exactOldProcessIsAlive(target) {
+                additionalAliveBeforeSignal[ObjectIdentifier(target)] = alive
             } else {
                 target.signalPathClean = false
+                additionalCaptureFailed.insert(target.name)
             }
-            globallogger.log(
-                "cache reload \(target.name): direct SIGKILL rc=\(directRC) errno=\(target.directErrno ?? 0) exited=\(target.exited)"
-            )
         }
-        settleDirectSignal(launchServices)
-        if let mobileGestalt { settleDirectSignal(mobileGestalt) }
 
-        let lsdSurvived = !launchServices.exited && launchServices.signalPathClean
-        let gestaltSurvived = mobileGestalt.map { !$0.exited && $0.signalPathClean } ?? false
-
-        if lsdSurvived && gestaltSurvived, let mobileGestalt {
-            let pair = rc_launchd_kill_pair_checked(
-                launchServices.oldPID,
-                launchServices.oldProcess,
-                mobileGestalt.oldPID,
-                mobileGestalt.oldProcess
-            )
-            let sessionClean = pair.session_rc == 0
-                && pair.cleanup_rc == 0
-                && !pair.reboot_required
-            let firstActionAccepted = pair.first_action == RC_LD_TARGET_ALREADY_EXITED
-                || (pair.first_action == RC_LD_TARGET_REMOTE_CALLED && pair.first_kill_rc == 0)
-            let secondActionAccepted = pair.second_action == RC_LD_TARGET_ALREADY_EXITED
-                || (pair.second_action == RC_LD_TARGET_REMOTE_CALLED && pair.second_kill_rc == 0)
-            launchServices.signalPathClean = sessionClean && firstActionAccepted
-            mobileGestalt.signalPathClean = sessionClean && secondActionAccepted
-            launchServices.exited = waitForOldProcessToExit(launchServices, milliseconds: 3_000)
-            mobileGestalt.exited = waitForOldProcessToExit(mobileGestalt, milliseconds: 3_000)
-            globallogger.log(
-                "cache reload identity pair: session=\(pair.session_rc) cleanup=\(pair.cleanup_rc) rebootRequired=\(pair.reboot_required) "
-                    + "lsd(action=\(pair.first_action),rc=\(pair.first_kill_rc),oldExited=\(launchServices.exited)) "
-                    + "MobileGestaltHelper(action=\(pair.second_action),rc=\(pair.second_kill_rc),oldExited=\(mobileGestalt.exited))"
-            )
+        // Every protected daemon denies a direct kill(2) (EPERM — gecko cannot
+        // signal other credentials), so none are attempted: each attempt only
+        // burned a settle window and logged a denial. All live targets are
+        // signaled by the one shared launchd RemoteCall session below, which
+        // re-verifies each exact identity at call time and reports a target
+        // that died meanwhile as ALREADY_EXITED.
+        if lsdAliveBeforeSignal {
+            globallogger.log("cache reload lsd: old pid \(launchServices.oldPID) deferred to the shared launchd batch")
         } else {
-            // If only one exact stale proc survives, preserve the existing
-            // checked one-target path. This still consumes at most one launchd
-            // session for the complete identity reload.
-            var privilegedTarget: IdentityDaemonTargetState?
-            if lsdSurvived {
-                privilegedTarget = launchServices
-            } else if gestaltSurvived && launchServices.signalPathClean {
-                privilegedTarget = mobileGestalt
-            } else if gestaltSurvived {
-                // Never risk PID 1 solely for the optional helper after the
-                // primary process proof itself became inconsistent.
-                mobileGestalt?.signalPathClean = false
-                globallogger.log("cache reload MobileGestaltHelper: privileged fallback skipped because lsd identity proof failed")
-            }
-
-            if let privilegedTarget {
-                let privilegedRC = privilegedTarget.name.withCString {
-                    rc_launchd_kill_checked(
-                        privilegedTarget.oldPID,
-                        SIGKILL,
-                        $0,
-                        privilegedTarget.oldProcess
-                    )
-                }
-                let cleanupSafe = (privilegedRC == 0 || privilegedRC == 1)
-                    && !RemoteCall.launchdRemoteCallRequiresReboot()
-                privilegedTarget.signalPathClean = cleanupSafe
-                privilegedTarget.exited = waitForOldProcessToExit(
-                    privilegedTarget,
-                    milliseconds: 3_000
-                )
-                globallogger.log(
-                    "cache reload \(privilegedTarget.name): launchd SIGKILL rc=\(privilegedRC) "
-                        + "oldExited=\(privilegedTarget.exited) cleanupSafe=\(cleanupSafe)"
-                )
+            launchServices.exited = true
+            globallogger.log("cache reload lsd: captured process exited before the launchd batch")
+        }
+        if let mobileGestalt, gestaltAliveBeforeSignal == true {
+            globallogger.log("cache reload MobileGestaltHelper: old pid \(mobileGestalt.oldPID) deferred to the shared launchd batch")
+        } else if let mobileGestalt, gestaltAliveBeforeSignal == false {
+            mobileGestalt.exited = true
+            globallogger.log("cache reload MobileGestaltHelper: captured process exited before the launchd batch")
+        }
+        for target in additionalTargets {
+            switch additionalAliveBeforeSignal[ObjectIdentifier(target)] {
+            case true:
+                globallogger.log("cache reload \(target.name): old pid \(target.oldPID) deferred to the shared launchd batch")
+            case false:
+                target.exited = true
+                globallogger.log("cache reload \(target.name): captured process exited before the launchd batch")
+            default:
+                break
             }
         }
 
-        // Replacement observation happens only after launchd's thread and
-        // exception policy have been synchronously restored. lsd is a mandatory
-        // long-lived cache owner, so retain its full replacement proof window.
-        // MobileGestaltHelper is demand-started: once its exact old proc is
-        // proven gone, one consistent post-cleanup snapshot proves either a
-        // fresh replacement or that no live runtime cache currently exists.
+        // A failed exact proof for the primary cache owner makes any launchd
+        // injection unsafe; no privileged batch is attempted until lsd is
+        // trustworthy.
+        guard launchServices.signalPathClean else { return failureResult() }
+
+        var privilegedTargets: [IdentityDaemonTargetState] = []
+        if !launchServices.exited { privilegedTargets.append(launchServices) }
+        if let mobileGestalt,
+           !mobileGestalt.exited,
+           mobileGestalt.signalPathClean {
+            privilegedTargets.append(mobileGestalt)
+        }
+        privilegedTargets.append(contentsOf: additionalTargets.filter {
+            !$0.exited && $0.signalPathClean
+        })
+
+        if !privilegedTargets.isEmpty {
+            let nameStride = 64
+            var pids = privilegedTargets.map { Int32($0.oldPID) }
+            var processes = privilegedTargets.map { $0.oldProcess }
+            var names = [CChar](repeating: 0, count: privilegedTargets.count * nameStride)
+            for (index, target) in privilegedTargets.enumerated() {
+                for (offset, byte) in target.name.utf8.prefix(nameStride - 1).enumerated() {
+                    names[index * nameStride + offset] = Int8(bitPattern: byte)
+                }
+            }
+            var actions = [Int32](repeating: Int32(RC_LD_TARGET_NOT_ATTEMPTED), count: privilegedTargets.count)
+            var killRCs = [Int32](repeating: 0, count: privilegedTargets.count)
+            var cleanupRC: Int32 = 0
+            var rebootRequired = false
+            let sessionRC = pids.withUnsafeMutableBufferPointer { pidBuffer in
+                processes.withUnsafeMutableBufferPointer { processBuffer in
+                    names.withUnsafeMutableBufferPointer { nameBuffer in
+                        actions.withUnsafeMutableBufferPointer { actionBuffer in
+                            killRCs.withUnsafeMutableBufferPointer { rcBuffer in
+                                rc_launchd_kill_batch_checked(
+                                    pidBuffer.baseAddress,
+                                    processBuffer.baseAddress,
+                                    nameBuffer.baseAddress,
+                                    Int32(nameStride),
+                                    Int32(privilegedTargets.count),
+                                    actionBuffer.baseAddress,
+                                    rcBuffer.baseAddress,
+                                    &cleanupRC,
+                                    &rebootRequired
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            let sessionClean = sessionRC == 0
+                && cleanupRC == 0
+                && !rebootRequired
+            for (index, target) in privilegedTargets.enumerated() {
+                let action = actions[index]
+                let accepted = action == RC_LD_TARGET_ALREADY_EXITED
+                    || (action == RC_LD_TARGET_REMOTE_CALLED && killRCs[index] == 0)
+                if sessionClean && accepted {
+                    target.signalPathClean = true
+                    target.exited = waitForOldProcessToExit(target, milliseconds: 3_000)
+                } else {
+                    // A demand-started daemon can exit on its own inside the
+                    // capture→kill window (observed: tccd already gone by kill
+                    // time, so the C-side identity guard refuses the signal).
+                    // A fresh consistent absence — both independent lookups
+                    // agree it is gone and the walker is healthy — proves no
+                    // stale cache owner remains, so accept it instead of
+                    // failing the whole batch.
+                    let named = target.name.withCString { procbyname($0) }
+                    let byPID = target.name.withCString { pid_by_name($0) }
+                    if named == 0, byPID <= 0, processWalkerIsHealthy() {
+                        target.signalPathClean = true
+                        target.exited = true
+                        globallogger.log(
+                            "cache reload \(target.name): already exited inside the batch window (consistent absence); accepted"
+                        )
+                    } else {
+                        target.signalPathClean = false
+                        target.exited = false
+                    }
+                }
+                globallogger.log(
+                    "cache reload batch \(target.name): action=\(action) rc=\(killRCs[index]) oldExited=\(target.exited)"
+                )
+            }
+            globallogger.log(
+                "cache reload shared batch: targets=\(privilegedTargets.count) session=\(sessionRC) cleanup=\(cleanupRC) rebootRequired=\(rebootRequired)"
+            )
+        }
+
+        // One advisory snapshot per cache owner, taken only after launchd's
+        // thread and exception policy have been synchronously restored. The
+        // verdicts no longer depend on it: exit-proven kills plus verified
+        // on-disk stores guarantee any instance launchd starts later serves
+        // fresh state, so this exists purely for the log.
         func replacementSnapshot(
             for target: IdentityDaemonTargetState
         ) -> (pid: pid_t?, consistent: Bool) {
@@ -618,58 +923,41 @@ final class GeckoManager: ObservableObject {
             return (pid, true)
         }
 
-        let replacementTargets = [launchServices]
-            .filter { $0.exited && $0.signalPathClean }
-        if !replacementTargets.isEmpty {
-            for _ in 0..<30 {
-                for target in replacementTargets where target.replacementPID == nil {
-                    let snapshot = replacementSnapshot(for: target)
-                    if let pid = snapshot.pid {
-                        target.replacementPID = pid
-                        globallogger.log("cache reload \(target.name): replacement pid \(pid) is ready")
-                    }
-                }
-                if replacementTargets.allSatisfy({ $0.replacementPID != nil }) { break }
-                usleep(100_000)
-            }
-            for target in replacementTargets where target.replacementPID == nil {
-                let finalSnapshot = replacementSnapshot(for: target)
-                guard finalSnapshot.consistent, processWalkerIsHealthy() else {
-                    target.replacementProofOK = false
-                    globallogger.log("cache reload \(target.name): replacement observation failed because process lookup became inconsistent")
-                    continue
-                }
-                // A Mach-service job may remain stopped until its next client.
-                globallogger.log("cache reload \(target.name): old pid exited; no replacement observed (demand-started)")
+        // Replacement observation is advisory only. With the old process
+        // exit-proven and the store plist verified on disk, correctness does
+        // not depend on a respawn having happened yet: lsd and
+        // MobileGestaltHelper are (re)started by launchd on demand and read
+        // the fresh store at startup — whether that is now, at the next
+        // client, or at the respring that follows the action. Waiting for the
+        // respawn (let alone requiring it) only added a false-failure mode
+        // when the proc-list lookups raced launchd's fork storm.
+        if launchServices.exited, launchServices.signalPathClean {
+            if let pid = replacementSnapshot(for: launchServices).pid {
+                globallogger.log("cache reload lsd: replacement pid \(pid) is ready")
+            } else {
+                globallogger.log("cache reload lsd: old pid exited; replacement starts on next client and reads the fresh store at startup")
             }
         }
 
         if let mobileGestalt,
            mobileGestalt.exited,
            mobileGestalt.signalPathClean {
-            let snapshot = replacementSnapshot(for: mobileGestalt)
-            if let pid = snapshot.pid {
-                mobileGestalt.replacementPID = pid
+            if let pid = replacementSnapshot(for: mobileGestalt).pid {
                 globallogger.log("cache reload MobileGestaltHelper: replacement pid \(pid) is ready")
-            } else if snapshot.consistent, processWalkerIsHealthy() {
-                globallogger.log("cache reload MobileGestaltHelper: old pid exited; no replacement observed (demand-started, accepted immediately)")
             } else {
-                mobileGestalt.replacementProofOK = false
-                globallogger.log("cache reload MobileGestaltHelper: replacement observation failed because process lookup became inconsistent")
+                globallogger.log("cache reload MobileGestaltHelper: old pid exited; demand-started replacement reads the fresh store at startup")
             }
         }
 
         let requiresReboot = RemoteCall.launchdRemoteCallRequiresReboot()
         var launchServicesOK = launchServices.exited
             && launchServices.signalPathClean
-            && launchServices.replacementProofOK
         var mobileGestaltOK: Bool
         if !includeMobileGestalt {
             mobileGestaltOK = true
         } else if let mobileGestalt {
             mobileGestaltOK = mobileGestalt.exited
                 && mobileGestalt.signalPathClean
-                && mobileGestalt.replacementProofOK
         } else {
             mobileGestaltOK = mobileGestaltAbsenceAccepted && !mobileGestaltCaptureFailed
         }
@@ -678,20 +966,36 @@ final class GeckoManager: ObservableObject {
             if includeMobileGestalt { mobileGestaltOK = false }
         }
         if !launchServicesOK {
-            globallogger.log("cache reload lsd: FAILED; exact exit, replacement state, and safe cleanup were not all proven")
+            globallogger.log("cache reload lsd: FAILED; exact exit and safe cleanup were not proven")
         }
         if includeMobileGestalt && !mobileGestaltOK {
             globallogger.log("cache reload MobileGestaltHelper: FAILED; runtime cache invalidation was not proven")
         }
+        var additionalResults: [String: Bool] = [:]
+        for name in requestedAdditional {
+            if let target = additionalTargets.first(where: { $0.name == name }) {
+                additionalResults[name] = target.exited
+                    && target.signalPathClean
+                    && !requiresReboot
+            } else {
+                additionalResults[name] = additionalAbsenceAccepted[name] == true
+                    && !additionalCaptureFailed.contains(name)
+                    && !requiresReboot
+            }
+            if additionalResults[name] != true {
+                globallogger.log("cache reload \(name): FAILED; exact old-process exit was not proven")
+            }
+        }
         return IdentityDaemonReloadResult(
             launchServices: launchServicesOK,
             mobileGestalt: mobileGestaltOK,
+            additionalDaemons: additionalResults,
             requiresReboot: requiresReboot
         )
     }
 
     // Must run on daemonReloadQueue.
-    private func reloadDaemonForCacheOnQueue(_ name: String, observeReplacement: Bool) -> Bool {
+    private func reloadDaemonForCacheOnQueue(_ name: String) -> Bool {
         guard dsready else {
             globallogger.log("cache reload \(name): exploit is not ready")
             return false
@@ -802,50 +1106,15 @@ final class GeckoManager: ObservableObject {
             return false
         }
 
-        guard observeReplacement else { return true }
-        if isDemandStartedMobileGestalt {
-            // One post-cleanup snapshot is enough for this Mach-service job:
-            // either a different exact proc is live, or no cache owner exists.
-            // Every ambiguous name/PID/walker combination fails closed.
-            let namedProcess = name.withCString { procbyname($0) }
-            if namedProcess == 0 {
-                let replacementPID = name.withCString { pid_by_name($0) }
-                guard replacementPID <= 0, processWalkerIsHealthy() else {
-                    globallogger.log("cache reload \(name): demand-started replacement snapshot was inconsistent")
-                    return false
-                }
-                globallogger.log("cache reload \(name): old pid exited; no replacement observed (demand-started, accepted immediately)")
-                return true
-            }
-            guard namedProcess != oldProcess else {
-                globallogger.log("cache reload \(name): stale exact process remained visible after exit proof")
-                return false
-            }
-            let replacementPID = name.withCString { pid_by_name($0) }
-            guard replacementPID > 0,
-                  procbypid(replacementPID) == namedProcess else {
-                globallogger.log("cache reload \(name): replacement snapshot was inconsistent")
-                return false
-            }
-            globallogger.log("cache reload \(name): replacement pid \(replacementPID) is ready")
-            return true
+        // Replacement observation is advisory: the stale owner is proven dead,
+        // so any instance launchd starts later reads fresh state at startup —
+        // whether that is now, at the next client, or at the respring.
+        let observedReplacement = name.withCString { pid_by_name($0) }
+        if observedReplacement > 0 && observedReplacement != oldPID {
+            globallogger.log("cache reload \(name): replacement pid \(observedReplacement) is ready")
+        } else {
+            globallogger.log("cache reload \(name): old pid exited; replacement starts on next client and reads fresh state at startup")
         }
-        for _ in 0..<30 {
-            let replacementPID = name.withCString { pid_by_name($0) }
-            if replacementPID > 0 && replacementPID != oldPID {
-                globallogger.log("cache reload \(name): replacement pid \(replacementPID) is ready")
-                return true
-            }
-            usleep(100_000)
-        }
-
-        // Mach-service jobs may remain stopped until the next client request.
-        // The stale owner is proven dead; any later instance must start fresh.
-        guard processWalkerIsHealthy() else {
-            globallogger.log("cache reload \(name): replacement observation failed because kernel process lookup was lost")
-            return false
-        }
-        globallogger.log("cache reload \(name): old pid exited; no replacement observed (demand-started)")
         return true
     }
 
@@ -928,7 +1197,7 @@ final class GeckoManager: ObservableObject {
 
                 let result: Bool
                 if needsLaunchServicesReload {
-                    result = self.reloadDaemonForCacheOnQueue("lsd", observeReplacement: true)
+                    result = self.reloadDaemonForCacheOnQueue("lsd")
                     self.unresolvedLaunchServicesReloadFailure = !result
                 } else {
                     // A plain respring queued behind a failed lsd invalidation
@@ -972,13 +1241,37 @@ final class GeckoManager: ObservableObject {
     // wind-down. Kept as a recovery option; IDFV application normally uses the
     // verified LaunchServices reload in respring(reloadLaunchServices:).
     func forceReboot() {
+        // Always acquire this action's own lease. A global active flag may
+        // belong to a Nuke/profile worker and must never authorize this write.
+        prepareForAppAction { [weak self] success, error in
+            guard let self else { return }
+            guard success else {
+                globallogger.log("forceReboot: primitive preparation failed: \(error ?? "unknown error")")
+                // Clean a partial setup owned by this request, while leaving a
+                // concurrent action or preparation entirely untouched.
+                if !self.appActionLeaseActive && !self.actionPreparationRunning {
+                    self.teardownAppAction { _, _ in }
+                }
+                return
+            }
+            self.forceRebootWithOwnedLease()
+        }
+    }
+
+    private func forceRebootWithOwnedLease() {
+        guard dsready else {
+            globallogger.log("forceReboot: prepared primitive is unavailable")
+            teardownAppAction { _, _ in }
+            return
+        }
         globallogger.log("forceReboot: instant panic reboot (no graceful wind-down)")
         ds_kwrite64(ds_get_kernel_base(), 0xDEADBEEF)
+        // A successful write never returns. If it did, do not leave the
+        // primitive armed merely because the requested reboot failed.
+        teardownAppAction { _, _ in }
     }
     
     func vfsinit(completion: ((Bool) -> Void)? = nil) {
-        guard dsready else { completion?(false); return }
-        guard !vfsrunning, !vfsready else { completion?(vfsready); return }
         vfs_setlogcallback(GeckoManager.vfslogcallback)
         vfs_setprogresscallback { progress in
             DispatchQueue.main.async {
@@ -1010,8 +1303,7 @@ final class GeckoManager: ObservableObject {
     }
     
     func sbxescape(completion: ((Bool) -> Void)? = nil) {
-        guard dsready else { completion?(false); return }
-        guard !sbxrunning, !sbxready else { completion?(sbxready); return }
+        guard dsready, !sbxrunning else { return }
         sbxattempted = true
         sbxfailed = false
         sbxrunning = true

@@ -22,7 +22,7 @@ struct ProfileArchiveEntry: Codable, Equatable {
     let relativePath: String
     let kind: ProfileArchiveEntryKind
     let size: Int64
-    let sha256: String?
+    var sha256: String?
     let symbolicLinkTarget: String?
     let posixMode: UInt32
     let ownerUID: UInt32
@@ -192,6 +192,31 @@ enum ProfileArchiveManifestError: LocalizedError {
 enum ProfileArchiveManifestStore {
     static let fileName = "manifest.json"
 
+    // Creation needs to prove that the archive did not change while its files
+    // were being hashed. Re-reading every byte a second time is unnecessary:
+    // an exact second metadata inventory catches additions, removals, renames,
+    // replacements, size changes and ordinary in-place writes via inode/ctime/
+    // mtime while retaining the SHA-256 captured by the first pass.
+    private struct StabilityToken: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        let mode: UInt32
+        let size: Int64
+        let uid: UInt32
+        let gid: UInt32
+        let flags: UInt32
+        let modifiedSeconds: Int64
+        let modifiedNanoseconds: Int64
+        let changedSeconds: Int64
+        let changedNanoseconds: Int64
+        let symbolicLinkTarget: String?
+    }
+
+    private struct InventorySnapshot {
+        let entries: [ProfileArchiveEntry]
+        let stability: [String: StabilityToken]
+    }
+
     static func create(
         at archiveRoot: URL,
         target: String,
@@ -254,7 +279,8 @@ enum ProfileArchiveManifestStore {
             }
         }
 
-        let entries = try inventory(root: root)
+        let snapshot = try inventorySnapshot(root: root)
+        let entries = snapshot.entries
         let manifest = ProfileArchiveManifest(
             schemaVersion: ProfileArchiveManifest.supportedSchemaVersion,
             target: target.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -272,13 +298,12 @@ enum ProfileArchiveManifestStore {
                 "archive cannot be manifested: \(first.message)"
             )
         }
-        // Do not hash the whole archive a second time here. Every caller
-        // immediately runs ProfileArchiveManifestStore.validate(), which
-        // re-inventories and hashes the files again and compares them with the
-        // manifest just written. That validation is the confirmation pass.
-        // The old private confirmation doubled the SHA-256 work (on a 1.19 GB
-        // archive it alone was a full read of every byte) without adding a
-        // check the caller did not already perform.
+        let confirmationStability = try stabilityInventory(root: root)
+        guard confirmationStability == snapshot.stability else {
+            throw ProfileArchiveManifestError.filesystem(
+                "archive changed while its manifest was being constructed"
+            )
+        }
         try write(manifest, to: root.appendingPathComponent(fileName, isDirectory: false))
         return manifest
     }
@@ -298,7 +323,8 @@ enum ProfileArchiveManifestStore {
     static func validate(
         at archiveRoot: URL,
         policy: ProfileArchiveValidationPolicy = .strict(),
-        currentDatabaseInputs: [ProfileArchiveDatabaseInput] = []
+        currentDatabaseInputs: [ProfileArchiveDatabaseInput] = [],
+        verifyInventory: Bool = true
     ) -> ProfileArchiveValidationReport {
         let root = archiveRoot.standardizedFileURL
         var issues: [ProfileArchiveValidationIssue] = []
@@ -343,16 +369,18 @@ enum ProfileArchiveManifestStore {
         }
         validateDatabases(manifest, root: root, currentInputs: currentInputs, issues: &issues)
 
-        do {
-            let actual = try inventory(root: root)
-            compareInventory(
-                expected: manifest.entries,
-                actual: actual,
-                compareMetadata: false,
-                issues: &issues
-            )
-        } catch {
-            issues.append(issue("inventory.unreadable", error.localizedDescription))
+        if verifyInventory {
+            do {
+                let actual = try inventory(root: root)
+                compareInventory(
+                    expected: manifest.entries,
+                    actual: actual,
+                    compareMetadata: false,
+                    issues: &issues
+                )
+            } catch {
+                issues.append(issue("inventory.unreadable", error.localizedDescription))
+            }
         }
 
         return ProfileArchiveValidationReport(manifest: manifest, issues: issues)
@@ -371,6 +399,32 @@ enum ProfileArchiveManifestStore {
         do {
             try validateRelativePath(relativePath)
             manifest = try load(at: root)
+        } catch {
+            return [issue("subtree.manifest", error.localizedDescription, path: relativePath)]
+        }
+        return validateRestoredSubtree(
+            manifest: manifest,
+            relativePath: relativePath,
+            against: destinationRoot,
+            ignoredRelativePaths: ignoredRelativePaths,
+            ignoredRelativePathPredicate: ignoredRelativePathPredicate,
+            compareMetadata: compareMetadata
+        )
+    }
+
+    // Callers that verify several restored roots can load the manifest once
+    // and reuse it. This avoids repeatedly decoding a potentially large JSON
+    // manifest without changing any file or hash checks.
+    static func validateRestoredSubtree(
+        manifest: ProfileArchiveManifest,
+        relativePath: String,
+        against destinationRoot: URL,
+        ignoredRelativePaths: Set<String> = [],
+        ignoredRelativePathPredicate: ((String) -> Bool)? = nil,
+        compareMetadata: Bool = true
+    ) -> [ProfileArchiveValidationIssue] {
+        do {
+            try validateRelativePath(relativePath)
         } catch {
             return [issue("subtree.manifest", error.localizedDescription, path: relativePath)]
         }
@@ -536,13 +590,15 @@ enum ProfileArchiveManifestStore {
         issues: inout [ProfileArchiveValidationIssue]
     ) {
         let byPath = Dictionary(grouping: manifest.entries, by: \ProfileArchiveEntry.relativePath)
+        // tcc.json is intentionally not required: TCC handling is disabled
+        // (ProfileEngine.tccHandlingDisabled) and new archives omit the file.
+        // Legacy archives that still carry it validate unchanged.
         for path in [
             "scope.json",
             "identity.json",
             "keychain.json",
             "keychain_aux.json",
             "cookies.json",
-            "tcc.json",
         ] {
             guard let values = byPath[path], values.count == 1, values[0].kind == .regularFile else {
                 issues.append(issue(
@@ -760,12 +816,15 @@ enum ProfileArchiveManifestStore {
     ) throws -> [ProfileArchiveEntry] {
         try validateRelativePath(mappedRelativePath)
         var entries: [ProfileArchiveEntry] = []
+        var pendingHashes: [(index: Int, url: URL)] = []
         try appendMappedEntry(
             at: url,
             mappedRelativePath: mappedRelativePath,
             isIgnored: isIgnored,
-            entries: &entries
+            entries: &entries,
+            pendingHashes: &pendingHashes
         )
+        entries = try hashPendingEntries(entries, pendingHashes: pendingHashes)
         return entries.sorted { $0.relativePath < $1.relativePath }
     }
 
@@ -773,7 +832,8 @@ enum ProfileArchiveManifestStore {
         at url: URL,
         mappedRelativePath: String,
         isIgnored: (String) -> Bool,
-        entries: inout [ProfileArchiveEntry]
+        entries: inout [ProfileArchiveEntry],
+        pendingHashes: inout [(index: Int, url: URL)]
     ) throws {
         if isIgnored(mappedRelativePath) { return }
         var status = stat()
@@ -815,7 +875,8 @@ enum ProfileArchiveManifestStore {
                     at: url.appendingPathComponent(name, isDirectory: false),
                     mappedRelativePath: childMappedPath,
                     isIgnored: isIgnored,
-                    entries: &entries
+                    entries: &entries,
+                    pendingHashes: &pendingHashes
                 )
             }
         } else if type == S_IFREG {
@@ -823,13 +884,14 @@ enum ProfileArchiveManifestStore {
                 relativePath: mappedRelativePath,
                 kind: .regularFile,
                 size: Int64(status.st_size),
-                sha256: try sha256(of: url),
+                sha256: nil,
                 symbolicLinkTarget: nil,
                 posixMode: mode,
                 ownerUID: uid,
                 ownerGID: gid,
                 bsdFlags: flags
             ))
+            pendingHashes.append((entries.count - 1, url))
         } else if type == S_IFLNK {
             let target: String
             do {
@@ -857,18 +919,112 @@ enum ProfileArchiveManifestStore {
         }
     }
 
+    private static func stabilityToken(
+        status: stat,
+        symbolicLinkTarget: String?
+    ) -> StabilityToken {
+        StabilityToken(
+            device: UInt64(status.st_dev),
+            inode: UInt64(status.st_ino),
+            mode: UInt32(status.st_mode),
+            size: Int64(status.st_size),
+            uid: UInt32(status.st_uid),
+            gid: UInt32(status.st_gid),
+            flags: UInt32(status.st_flags),
+            modifiedSeconds: Int64(status.st_mtimespec.tv_sec),
+            modifiedNanoseconds: Int64(status.st_mtimespec.tv_nsec),
+            changedSeconds: Int64(status.st_ctimespec.tv_sec),
+            changedNanoseconds: Int64(status.st_ctimespec.tv_nsec),
+            symbolicLinkTarget: symbolicLinkTarget
+        )
+    }
+
+    private static func hashPendingEntries(
+        _ entries: [ProfileArchiveEntry],
+        pendingHashes: [(index: Int, url: URL)]
+    ) throws -> [ProfileArchiveEntry] {
+        guard !pendingHashes.isEmpty else { return entries }
+        var result = entries
+        let slots = DispatchSemaphore(value: 16)
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var firstError: (url: URL, description: String)?
+        for pending in pendingHashes {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                slots.wait()
+                do {
+                    let digest = try sha256(of: pending.url)
+                    lock.lock()
+                    result[pending.index].sha256 = digest
+                    lock.unlock()
+                } catch let manifestError as ProfileArchiveManifestError {
+                    lock.lock()
+                    if firstError == nil { firstError = (pending.url, "\(manifestError)") }
+                    lock.unlock()
+                } catch {
+                    lock.lock()
+                    if firstError == nil { firstError = (pending.url, error.localizedDescription) }
+                    lock.unlock()
+                }
+                slots.signal()
+                group.leave()
+            }
+        }
+        group.wait()
+        if let failure = firstError {
+            throw ProfileArchiveManifestError.filesystem(
+                "parallel hash pass failed at \(failure.url.path): \(failure.description)"
+            )
+        }
+        return result
+    }
+
     private static func inventory(root: URL) throws -> [ProfileArchiveEntry] {
+        try inventorySnapshot(root: root).entries
+    }
+
+    private static func inventorySnapshot(root: URL) throws -> InventorySnapshot {
         try requireDirectory(root)
         var entries: [ProfileArchiveEntry] = []
-        try inventoryDirectory(root: root, directory: root, relativePrefix: "", entries: &entries)
-        return entries.sorted { $0.relativePath < $1.relativePath }
+        var stability: [String: StabilityToken] = [:]
+        var rootStatus = stat()
+        guard lstat(root.path, &rootStatus) == 0 else {
+            throw ProfileArchiveManifestError.filesystem(
+                "lstat failed for archive root: \(posixErrorDescription())"
+            )
+        }
+        stability[""] = stabilityToken(status: rootStatus, symbolicLinkTarget: nil)
+        // Parallel hashing: the walk itself stays serial (enumeration is
+        // cheap and preserves deterministic discovery), but regular files are
+        // hashed on a bounded concurrent pool instead of inline. The copies in
+        // the archive are often APFS clones (never actually read), so this
+        // hash pass was the dominant real-I/O cost of every save and every
+        // activation preflight. Identical output — same entries, same hashes,
+        // same sorted order; only the wall time changes.
+        var pendingHashes: [(index: Int, url: URL)] = []
+        try inventoryDirectory(
+            root: root,
+            directory: root,
+            relativePrefix: "",
+            entries: &entries,
+            pendingHashes: &pendingHashes,
+            stability: &stability
+        )
+        entries = try hashPendingEntries(entries, pendingHashes: pendingHashes)
+        return InventorySnapshot(
+            entries: entries.sorted { $0.relativePath < $1.relativePath },
+            stability: stability
+        )
     }
 
     private static func inventoryDirectory(
         root: URL,
         directory: URL,
         relativePrefix: String,
-        entries: inout [ProfileArchiveEntry]
+        entries: inout [ProfileArchiveEntry],
+        pendingHashes: inout [(index: Int, url: URL)],
+        stability: inout [String: StabilityToken]
     ) throws {
         let names: [String]
         do {
@@ -897,6 +1053,7 @@ enum ProfileArchiveManifestStore {
             let gid = UInt32(status.st_gid)
             let flags = UInt32(status.st_flags)
             if type == S_IFDIR {
+                stability[relative] = stabilityToken(status: status, symbolicLinkTarget: nil)
                 entries.append(ProfileArchiveEntry(
                     relativePath: relative,
                     kind: .directory,
@@ -912,20 +1069,24 @@ enum ProfileArchiveManifestStore {
                     root: root,
                     directory: url,
                     relativePrefix: relative,
-                    entries: &entries
+                    entries: &entries,
+                    pendingHashes: &pendingHashes,
+                    stability: &stability
                 )
             } else if type == S_IFREG {
+                stability[relative] = stabilityToken(status: status, symbolicLinkTarget: nil)
                 entries.append(ProfileArchiveEntry(
                     relativePath: relative,
                     kind: .regularFile,
                     size: Int64(status.st_size),
-                    sha256: try sha256(of: url),
+                    sha256: nil,
                     symbolicLinkTarget: nil,
                     posixMode: mode,
                     ownerUID: uid,
                     ownerGID: gid,
                     bsdFlags: flags
                 ))
+                pendingHashes.append((entries.count - 1, url))
             } else if type == S_IFLNK {
                 let target: String
                 do {
@@ -935,6 +1096,10 @@ enum ProfileArchiveManifestStore {
                         "readlink failed for \(relative): \(error.localizedDescription)"
                     )
                 }
+                stability[relative] = stabilityToken(
+                    status: status,
+                    symbolicLinkTarget: target
+                )
                 entries.append(ProfileArchiveEntry(
                     relativePath: relative,
                     kind: .symbolicLink,
@@ -952,6 +1117,71 @@ enum ProfileArchiveManifestStore {
                 )
             }
         }
+    }
+
+    private static func stabilityInventory(root: URL) throws -> [String: StabilityToken] {
+        try requireDirectory(root)
+        var result: [String: StabilityToken] = [:]
+
+        func walk(_ directory: URL, relativePrefix: String) throws {
+            var directoryStatus = stat()
+            guard lstat(directory.path, &directoryStatus) == 0 else {
+                throw ProfileArchiveManifestError.filesystem(
+                    "lstat failed for \(relativePrefix.isEmpty ? "archive root" : relativePrefix): \(posixErrorDescription())"
+                )
+            }
+            result[relativePrefix] = stabilityToken(
+                status: directoryStatus,
+                symbolicLinkTarget: nil
+            )
+
+            let names: [String]
+            do {
+                names = try FileManager.default.contentsOfDirectory(atPath: directory.path).sorted()
+            } catch {
+                throw ProfileArchiveManifestError.filesystem(
+                    "could not enumerate \(directory.path): \(error.localizedDescription)"
+                )
+            }
+            for name in names {
+                let relative = relativePrefix.isEmpty ? name : "\(relativePrefix)/\(name)"
+                if relative == fileName { continue }
+                try validateRelativePath(relative)
+                let url = try safeURL(for: relative, under: root)
+                var status = stat()
+                guard lstat(url.path, &status) == 0 else {
+                    throw ProfileArchiveManifestError.filesystem(
+                        "lstat failed for \(relative): \(posixErrorDescription())"
+                    )
+                }
+                let type = status.st_mode & S_IFMT
+                if type == S_IFDIR {
+                    try walk(url, relativePrefix: relative)
+                } else if type == S_IFREG {
+                    result[relative] = stabilityToken(status: status, symbolicLinkTarget: nil)
+                } else if type == S_IFLNK {
+                    let target: String
+                    do {
+                        target = try FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+                    } catch {
+                        throw ProfileArchiveManifestError.filesystem(
+                            "readlink failed for \(relative): \(error.localizedDescription)"
+                        )
+                    }
+                    result[relative] = stabilityToken(
+                        status: status,
+                        symbolicLinkTarget: target
+                    )
+                } else {
+                    throw ProfileArchiveManifestError.unsupportedEntry(
+                        "unsupported filesystem entry at \(relative) (mode 0\(String(status.st_mode, radix: 8)))"
+                    )
+                }
+            }
+        }
+
+        try walk(root, relativePrefix: "")
+        return result
     }
 
     private static func fingerprintDatabase(
@@ -1162,39 +1392,26 @@ enum ProfileArchiveManifestStore {
     }
 
     private static func sha256(of url: URL) throws -> String {
-        // Hash with a single fixed-size buffer. The previous FileHandle-based
-        // loop allocated a fresh 1 MiB Data per iteration on a GCD worker that
-        // had no per-iteration autorelease pool. On the iPhone 11 a 1.19 GB
-        // Instagram archive made Gecko grow to 2.2 GB and iOS killed it with
-        // Jetsam "per-process-limit" (JetsamEvent-2026-12-19-224109.ips).
-        // POSIX read + CryptoKit's buffer-pointer API never creates those
-        // autoreleased chunks.
-        let fd = open(url.path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else {
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forReadingFrom: url)
+        } catch {
             throw ProfileArchiveManifestError.filesystem(
-                "could not open \(url.path) for hashing: \(String(cString: strerror(errno)))"
+                "could not open \(url.path) for hashing: \(error.localizedDescription)"
             )
         }
-        defer { close(fd) }
+        defer { try? handle.close() }
         var digest = SHA256()
-        var buffer = [UInt8](repeating: 0, count: 1_048_576)
-        while true {
-            let count: Int = buffer.withUnsafeMutableBytes { raw in
-                while true {
-                    let n = read(fd, raw.baseAddress, raw.count)
-                    if n < 0 && errno == EINTR { continue }
-                    return n
-                }
+        do {
+            while true {
+                let chunk = try handle.read(upToCount: 1_048_576) ?? Data()
+                if chunk.isEmpty { break }
+                digest.update(data: chunk)
             }
-            if count == 0 { break }
-            guard count > 0 else {
-                throw ProfileArchiveManifestError.filesystem(
-                    "could not hash \(url.path): \(String(cString: strerror(errno)))"
-                )
-            }
-            buffer.withUnsafeBytes { raw in
-                digest.update(bufferPointer: UnsafeRawBufferPointer(rebasing: raw[0..<count]))
-            }
+        } catch {
+            throw ProfileArchiveManifestError.filesystem(
+                "could not hash \(url.path): \(error.localizedDescription)"
+            )
         }
         return hex(digest.finalize())
     }

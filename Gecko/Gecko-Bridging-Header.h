@@ -1,5 +1,5 @@
 //
-//  Gecko-Bridging-Header.h
+//  gecko-Bridging-Header.h
 //  gecko
 //
 
@@ -20,6 +20,8 @@ int proc_pidpath(int pid, void *buffer, uint32_t buffersize);
 #import "RemoteCall.h"
 #import "iosurface_scan.h"
 #import "ioreg_dump.h"
+#import "camring.h"
+#import "proc_walk_control.h"
 #import "classes/ProfileEntitlements.h"
 #import "funcs/GeckoLocation.h"
 

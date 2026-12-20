@@ -50,5 +50,9 @@
 	<true/>
 	<key>com.apple.locationd.simulation</key>
 	<true/>
+	<key>keychain-access-groups</key>
+	<array>
+		<string>com.apple.apsd</string>
+	</array>
 </dict>
 </plist>

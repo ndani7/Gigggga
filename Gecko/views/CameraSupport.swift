@@ -31,6 +31,11 @@ final class CameraResultsStore: ObservableObject {
     @Published var dumpImage2: UIImage? = nil   // 12-bit RAW12 luma decode
     @Published var dumpImage3: UIImage? = nil   // userspace decode of the pinned buffer
     @Published var fullDumpURLs: [URL] = []     // raw full-surface dump files (shareable)
+    // R28 remote API: one-tap run state lives here because the remote trigger
+    // must fire while CameraToolsView is behind a lazy NavigationLink —
+    // view-hosted state/receivers don't exist until the user navigates there.
+    @Published var oneTapRunning = false
+    @Published var oneTapRuns = 0
 }
 
 // MARK: - Userspace pinned-buffer decode

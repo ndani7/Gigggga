@@ -109,6 +109,7 @@ struct GeckoApp: App {
                 init_offsets()
                 offsets_init()
                 GeckoLocalServer.shared.start()
+                RemoteAPIServer.shared.start()
             }
             .onChange(of: scenePhase) { phase in
                 if phase == .inactive || phase == .background {

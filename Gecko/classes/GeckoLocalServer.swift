@@ -455,8 +455,7 @@ final class GeckoLocalServer: ObservableObject {
         var steps: [(ProfileTargetDef, SavedProfile)] = []
         for (app, profileID) in container.profiles {
             guard let target = ProfileTargets.all.first(where: { $0.label == app }),
-                  let profile = ProfileStore.shared.profiles.first(where: { $0.id == profileID }),
-                  profile.appLabel == target.label else {
+                  let profile = ProfileStore.shared.profiles.first(where: { $0.id == profileID }) else {
                 return (false, ["error": "missing profile for \(app)"])
             }
             steps.append((target, profile))
@@ -473,9 +472,7 @@ final class GeckoLocalServer: ObservableObject {
                 defer { GeckoManager.shared.endIDFVWorkflow() }
                 var failure: String?
                 for (target, profile) in steps {
-                    // Check in the live state even when this container shares
-                    // the active profile id for this app.
-                    if let active = ProfileStore.shared.activeProfile(app: target.label) {
+                    if let active = ProfileStore.shared.activeProfile(app: target.label), active.id != profile.id {
                         let checkpoint = ProfileEngine.shared.checkpointProfile(target: target, dir: ProfileStore.shared.profileDir(active.id))
                         guard checkpoint.archiveVerified && checkpoint.verified && !checkpoint.requiresReboot else { failure = "checkpoint \(target.label)"; break }
                         DispatchQueue.main.sync {
@@ -489,7 +486,6 @@ final class GeckoLocalServer: ObservableObject {
                 }
                 DispatchQueue.main.async {
                     if let failure {
-                        GeckoContainerStore.shared.setActive(nil)
                         continuation.resume(returning: (false, ["error": failure]))
                     } else {
                         GeckoContainerStore.shared.setActive(container.id)

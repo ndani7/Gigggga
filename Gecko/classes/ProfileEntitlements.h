@@ -8,4 +8,9 @@ NS_ASSUME_NONNULL_BEGIN
 NSDictionary * _Nullable gecko_entitlements_for_executable(NSString *path);
 NSDictionary * _Nullable gecko_entitlements_for_pid(pid_t pid);
 
+// Enumerates user-installed applications (App Store / sideloaded) through
+// LSApplicationWorkspace. Apple's own applications and this process itself
+// are excluded. Each entry maps "bundleIdentifier" and "name" to NSString.
+NSArray<NSDictionary<NSString *, NSString *> *> *gecko_installed_user_apps(void);
+
 NS_ASSUME_NONNULL_END

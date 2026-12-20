@@ -23,7 +23,6 @@ struct SettingsView: View {
     @AppStorage("showfmintabs") private var showfmintabs: Bool = true
     @AppStorage("selectedmethod") private var selectedmethod: method = .hybrid
     @AppStorage("rcdockunlimited") private var rcdockunlimited: Bool = false
-    @AppStorage("stashkrw") private var stashkrw: Bool = false
     @AppStorage("selectedFmAppsDisplayMode") private var selectedFmAppsDisplayMode: fmAppsDisplayMode = .appName
     @AppStorage("fmRecursiveSearch") private var fmRecursiveSearch: Bool = false
     
@@ -145,7 +144,6 @@ struct SettingsView: View {
 
                 #if !DISABLE_REMOTECALL
                 Section {
-                    Toggle("Stash KRW primitives", isOn: $stashkrw)
                     Toggle("Allow >10 dock icons", isOn: $rcdockunlimited)
                 } header: {
                     Text("RemoteCall")
@@ -166,10 +164,6 @@ struct SettingsView: View {
                             }
                         }
                         .disabled(downloadingkernelcache)
-                        
-                        Button("Fetch Kernelcache") {
-                            mgr.run()
-                        }
                         
                         HStack {
                             Button("Import Kernelcache from Files") {
@@ -641,6 +635,9 @@ struct SettingsView: View {
         
         UserDefaults.standard.removeObject(forKey: "gecko.kernelcache_path")
         UserDefaults.standard.removeObject(forKey: "gecko.kernelcache_size")
+        // R27: the alert promises "remove saved offsets" — actually remove the
+        // XPF-resolved kernproc offset too, so a re-download re-resolves it.
+        UserDefaults.standard.removeObject(forKey: "gecko.kernprocoff")
         
         let docsPath = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let kernelcacheDocPath = docsPath.appendingPathComponent("kernelcache")

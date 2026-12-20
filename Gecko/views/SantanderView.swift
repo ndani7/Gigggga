@@ -16,6 +16,10 @@ struct SantanderView: View {
 
     @AppStorage("selectedmethod") private var selectedmethod: method = .hybrid
     @ObservedObject private var mgr = GeckoManager.shared
+    @State private var ownsAppActionLease = false
+    @State private var preparing = false
+    @State private var leaseShouldRelease = false
+    @State private var prepareError: String?
 
     init(startPath: String = "/") {
         self.startpath = startPath.isEmpty ? "/" : startPath
@@ -52,14 +56,70 @@ struct SantanderView: View {
                     Text("File Manager not ready")
                         .font(.headline)
 
-                    Text("1. Switch to hybrid mode in settings\n2. Escape the Sandbox\n3. Initialise VFS\n4. Try again.")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                        .multilineTextAlignment(.center)
+                    if preparing || mgr.actionPreparationRunning {
+                        ProgressView()
+                        Text(mgr.actionPreparationStage.isEmpty ? "Preparing hybrid access…" : mgr.actionPreparationStage)
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                    } else if let prepareError {
+                        Text(prepareError)
+                            .font(.subheadline)
+                            .foregroundColor(.red)
+                            .multilineTextAlignment(.center)
+                    } else {
+                        Text("Run the exploit and prepare hybrid access\n(SBX reads + VFS writes) to browse the full file system.")
+                            .font(.subheadline)
+                            .foregroundColor(.secondary)
+                            .multilineTextAlignment(.center)
+                    }
+
+                    Button {
+                        prepareAccess()
+                    } label: {
+                        Label("Prepare Full Disk Access", systemImage: "key.horizontal")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(preparing || mgr.actionPreparationRunning)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .padding()
             }
+        }
+        .onDisappear { releaseAccess() }
+    }
+
+    // The file manager drives the same privileged session every other action
+    // uses: prepare arms exploit → sandbox escape → VFS and hands this view
+    // the lease; leaving the tab releases it so profile actions are never
+    // blocked by an idle armed primitive.
+    private func prepareAccess() {
+        preparing = true
+        prepareError = nil
+        mgr.prepareForAppAction { success, error in
+            DispatchQueue.main.async {
+                preparing = false
+                guard success else {
+                    prepareError = error ?? "Preparation failed."
+                    return
+                }
+                if leaseShouldRelease {
+                    leaseShouldRelease = false
+                    mgr.teardownAppAction { _, _ in }
+                } else {
+                    ownsAppActionLease = true
+                }
+            }
+        }
+    }
+
+    private func releaseAccess() {
+        if ownsAppActionLease {
+            ownsAppActionLease = false
+            mgr.teardownAppAction { _, _ in }
+        } else if preparing {
+            // The tab went away mid-preparation; once the chain completes,
+            // release immediately instead of holding an unowned lease.
+            leaseShouldRelease = true
         }
     }
 }

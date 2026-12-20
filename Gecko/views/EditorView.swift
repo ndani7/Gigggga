@@ -325,10 +325,7 @@ struct EditorView: View {
                     guard readbackMatches("immediate") else {
                         return (false, "MobileGestalt overwrite could not be verified. Do not respring; check the logs.")
                     }
-                    guard mgr.reloadDaemonForCache(
-                        "MobileGestaltHelper",
-                        observeReplacement: true
-                    ) else {
+                    guard mgr.reloadDaemonForCache("MobileGestaltHelper") else {
                         let guidance = RemoteCall.launchdRemoteCallRequiresReboot()
                             ? " Launchd cleanup could not be proven safe, so reboot before retrying."
                             : " A respring alone will not apply it; check the logs and retry."

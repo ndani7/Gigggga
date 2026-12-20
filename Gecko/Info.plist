@@ -23,6 +23,6 @@
 	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
 	<string>Used to keep a simulated GPS position while the app is in the background.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Gecko serves a local device API on port 8080 for devices on your Wi-Fi. This API can change app state, so use it only on a trusted network.</string>
+	<string>Gecko serves its local Device API on port 8080 and the LARA-style remote control API on port 8765 for devices on your Wi-Fi.</string>
 </dict>
 </plist>

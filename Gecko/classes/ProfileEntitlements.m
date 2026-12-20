@@ -160,3 +160,46 @@ NSDictionary *gecko_entitlements_for_pid(pid_t pid) {
     }
     return nil;
 }
+
+NSArray<NSDictionary<NSString *, NSString *> *> *gecko_installed_user_apps(void) {
+    // LSApplicationWorkspace has no usable public header; reach it through
+    // the runtime so the build needs no private decgeckotions.
+    Class workspaceClass = NSClassFromString(@"LSApplicationWorkspace");
+    if (!workspaceClass) return @[];
+    id workspace = [workspaceClass performSelector:@selector(defaultWorkspace)];
+    if (!workspace) return @[];
+    NSArray *applications = [workspace performSelector:@selector(allApplications)];
+    if (![applications isKindOfClass:[NSArray class]]) return @[];
+
+    NSString *selfBundleID = [[NSBundle mainBundle] bundleIdentifier];
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSString *> *> *byBundleID = [NSMutableDictionary dictionary];
+    for (id application in applications) {
+        if (![application respondsToSelector:@selector(bundleIdentifier)]) continue;
+        NSString *bundleID = [application performSelector:@selector(bundleIdentifier)];
+        if (![bundleID isKindOfClass:[NSString class]] || bundleID.length == 0) continue;
+        // User-installed only: system applications report a different
+        // application type, and anything Apple-signed is excluded outright
+        // because App Store updates of stock apps can report as User.
+        if ([application respondsToSelector:@selector(applicationType)]) {
+            NSString *type = [application performSelector:@selector(applicationType)];
+            if ([type isKindOfClass:[NSString class]] &&
+                [type caseInsensitiveCompare:@"User"] != NSOrderedSame) {
+                continue;
+            }
+        }
+        if ([bundleID hasPrefix:@"com.apple."]) continue;
+        // Never offer the running process itself, whatever bundle id the
+        // current re-sign carries.
+        if (selfBundleID.length > 0 && [bundleID caseInsensitiveCompare:selfBundleID] == NSOrderedSame) continue;
+
+        NSString *name = nil;
+        if ([application respondsToSelector:@selector(localizedName)]) {
+            name = [application performSelector:@selector(localizedName)];
+        }
+        if (![name isKindOfClass:[NSString class]] || name.length == 0) name = bundleID;
+        byBundleID[bundleID] = @{ @"bundleIdentifier": bundleID, @"name": name };
+    }
+    return [byBundleID.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] compare:b[@"name"] options:NSCaseInsensitiveSearch];
+    }];
+}
