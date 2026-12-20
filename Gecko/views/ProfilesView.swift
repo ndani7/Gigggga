@@ -198,8 +198,6 @@ struct ProfilesView: View {
     @State private var showRespringButton = false
 
     private let engine = ProfileEngine.shared
-    private let failedStatusMessage = "FAILED - ERRORS IN LOG"
-
     init(target: ProfileTargetDef, onNuke: ((Bool) -> Void)? = nil) {
         self.target = target
         self.onNuke = onNuke
@@ -211,18 +209,21 @@ struct ProfilesView: View {
         rollbackErrors: [String] = [],
         recoveryPath: String? = nil
     ) {
-        globallogger.log("[profile] \(operation): FAILED")
+        let allErrors = errors.isEmpty ? rollbackErrors : errors + rollbackErrors
+        globallogger.log("[profile] \(operation): FAILED \(GeckoProfileErrorCode.summary(for: allErrors))")
         if errors.isEmpty {
-            globallogger.log("[profile] \(operation) error: no detailed error was provided")
+            globallogger.log("[profile] \(operation) error: [GE-PROFILE-999] no detailed error was provided")
         } else {
             for (index, error) in errors.enumerated() {
                 let detail = error.replacingOccurrences(of: "\n", with: " | ")
-                globallogger.log("[profile] \(operation) error \(index + 1)/\(errors.count): \(detail)")
+                let code = GeckoProfileErrorCode.code(for: error)
+                globallogger.log("[profile] \(operation) error \(index + 1)/\(errors.count): [\(code)] \(detail)")
             }
         }
         for (index, error) in rollbackErrors.enumerated() {
             let detail = error.replacingOccurrences(of: "\n", with: " | ")
-            globallogger.log("[profile] \(operation) rollback error \(index + 1)/\(rollbackErrors.count): \(detail)")
+            let code = GeckoProfileErrorCode.code(for: error)
+            globallogger.log("[profile] \(operation) rollback error \(index + 1)/\(rollbackErrors.count): [\(code)] \(detail)")
         }
         if let recoveryPath {
             globallogger.log("[profile] \(operation) recovery archive: \(recoveryPath)")
@@ -636,7 +637,7 @@ struct ProfilesView: View {
                     Use Respring Now before opening \(target.label).
                     """
                 } else {
-                    statusMsg = failedStatusMessage
+                    statusMsg = "FAILED \(GeckoProfileErrorCode.summary(for: outcome.errors + outcome.rollbackErrors)) — ERRORS IN LOG"
                 }
                 let state = outcome.verified
                     ? "saved and reset"
@@ -708,7 +709,7 @@ struct ProfilesView: View {
                     The app was not reset; it is now safe to nuke it.
                     """
                 } else {
-                    statusMsg = failedStatusMessage
+                    statusMsg = "FAILED \(GeckoProfileErrorCode.summary(for: outcome.errors + outcome.rollbackErrors)) — ERRORS IN LOG"
                 }
                 globallogger.log("[profile] checkpoint '\(profile.label)' for \(target.label): kc=\(outcome.keychainCaptured) items=\(outcome.containerItems) verified=\(outcome.verified)")
             }
@@ -802,7 +803,7 @@ struct ProfilesView: View {
                     Use Respring Now before opening \(target.label).
                     """
                 } else {
-                    statusMsg = failedStatusMessage
+                    statusMsg = "FAILED \(GeckoProfileErrorCode.summary(for: outcome.errors + outcome.rollbackErrors)) — ERRORS IN LOG"
                 }
                 globallogger.log("[profile] switched to '\(profile.label)' for \(target.label): kc=\(outcome.keychainRestored) items=\(outcome.containerItems) verified=\(outcome.verified)")
             }
@@ -843,7 +844,7 @@ struct ProfilesView: View {
                 )
                 DispatchQueue.main.async {
                     busy = false
-                    statusMsg = failedStatusMessage
+                    statusMsg = "FAILED [GE-FS-001] — profile export failed; see log"
                 }
             }
         }

@@ -85,6 +85,10 @@ synchronized as lines are written and is no longer deleted at launch; at 8 MiB
 it rotates to `gecko.previous.log`. This preserves the last logged error or
 operation breadcrumb across a crash, force-close, or relaunch.
 
+Profile operations also emit stable diagnostic codes such as `GE-TCC-003`
+next to each error and in the summary alert. See [docs/ERROR_CODES.md](docs/ERROR_CODES.md)
+for the meaning of each code and the associated recovery step.
+
 ## What changed from LARA
 
 The project, target, product, scheme, source folder, app display name, bundle

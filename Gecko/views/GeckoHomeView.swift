@@ -160,7 +160,7 @@ struct GeckoHomeView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: mgr.dsrunning ? "hourglass" : "play.fill")
-                        Text(mgr.dsready ? "Engine ready" : (mgr.dsrunning ? "Starting…" : "Run exploit"))
+                        Text(mgr.dsrunning ? "Starting…" : (mgr.dsready ? (mgr.appActionEnvironmentReady ? "Engine ready" : "Prepare access") : "Run exploit"))
                     }
                     .font(.system(size: 14, weight: .bold, design: .rounded))
                     .foregroundStyle(GeckoTheme.background)
@@ -172,8 +172,8 @@ struct GeckoHomeView: View {
                         in: RoundedRectangle(cornerRadius: 14, style: .continuous)
                     )
                 }
-                .disabled(mgr.dsrunning || mgr.dsready)
-                .opacity((mgr.dsrunning || mgr.dsready) ? 0.55 : 1)
+                .disabled(mgr.dsrunning || (mgr.dsready && mgr.appActionEnvironmentReady))
+                .opacity((mgr.dsrunning || (mgr.dsready && mgr.appActionEnvironmentReady)) ? 0.55 : 1)
 
                 if mgr.dsready {
                     Button {

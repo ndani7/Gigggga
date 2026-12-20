@@ -127,7 +127,26 @@ final class GeckoManager: ObservableObject {
     }
     
     func run(completion: ((Bool) -> Void)? = nil) {
-        guard !dsrunning else { return }
+        // "Run exploit" is the single startup entry point used by Home. Bring
+        // up the complete hybrid environment (kernel -> sandbox -> VFS), not
+        // just DarkSword, so the SYSTEM card turns green without first having
+        // to start a profile operation.
+        guard !dsrunning else { completion?(dsready && appActionEnvironmentReady); return }
+        if dsready {
+            // DarkSword is already live. Finish any missing startup stage
+            // without re-running the kernel exploit; this also makes the Home
+            // button a safe retry after a transient VFS failure.
+            if !sbxready {
+                self.sbxescape { _ in
+                    self.vfsinit { _ in completion?(true) }
+                }
+            } else if !vfsready {
+                self.vfsinit { _ in completion?(true) }
+            } else {
+                completion?(true)
+            }
+            return
+        }
         dsrunning = true
         dsready = false
         dsfailed = false
@@ -167,14 +186,24 @@ final class GeckoManager: ObservableObject {
                     globallogger.log(String(format: "(ds) kernel_base:  0x%llx", self.kernbase))
                     globallogger.log(String(format: "(ds) kernel_slide: 0x%llx", self.kernslide))
                     globallogger.divider()
+                    // Preserve the old startup contract: running the engine
+                    // prepares sandbox escape and Hybrid VFS before reporting
+                    // completion. VFS is attempted even if sandbox escape
+                    // fails, so its own error is available in the log.
+                    self.sbxescape { _ in
+                        self.vfsinit { _ in
+                            self.logmsg("[startup] kernel, sandbox and VFS initialisation finished")
+                            completion?(success)
+                        }
+                    }
                 } else {
                     self.dsfailed = true
                     self.logmsg("\nexploit failed.\n")
                     globallogger.log("exploit failed.")
                     globallogger.divider()
+                    completion?(false)
                 }
                 self.dsprogress = 1.0
-                completion?(success)
             }
         }
     }
@@ -390,6 +419,11 @@ final class GeckoManager: ObservableObject {
                     guard let self else { return }
                     self.vfsready = vfs_isready()
                     self.dsready = ds_is_ready()
+                    // ds_teardown restores the process credentials/sandbox and
+                    // invalidates the previous escape. Stale green rows would
+                    // make the next launch skip sbx_escape or vfs_init.
+                    self.sbxready = false
+                    self.rcready = false
                     self.kernbase = self.dsready ? ds_get_kernel_base() : 0
                     self.kernslide = self.dsready ? ds_get_kernel_slide() : 0
                     self.appActionLeaseActive = false
@@ -1272,6 +1306,8 @@ final class GeckoManager: ObservableObject {
     }
     
     func vfsinit(completion: ((Bool) -> Void)? = nil) {
+        guard dsready else { completion?(false); return }
+        guard !vfsrunning, !vfsready else { completion?(vfsready); return }
         vfs_setlogcallback(GeckoManager.vfslogcallback)
         vfs_setprogresscallback { progress in
             DispatchQueue.main.async {
@@ -1303,7 +1339,8 @@ final class GeckoManager: ObservableObject {
     }
     
     func sbxescape(completion: ((Bool) -> Void)? = nil) {
-        guard dsready, !sbxrunning else { return }
+        guard dsready else { completion?(false); return }
+        guard !sbxrunning, !sbxready else { completion?(sbxready); return }
         sbxattempted = true
         sbxfailed = false
         sbxrunning = true

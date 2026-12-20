@@ -3869,6 +3869,14 @@ final class ProfileEngine {
 
     private let fingerprintSkeletonDirs = ["Documents", "Library", "tmp", "SystemData"]
 
+    // MCM's registration plists are owned by installd and refuse setattrlist
+    // even after a sandbox grant from Gecko. They are not user-visible content
+    // or account state, so a non-replayable metadata timestamp must not abort
+    // an otherwise fully verified profile save/switch.
+    private func isOptionalFingerprintTimestamp(_ key: String) -> Bool {
+        key.hasSuffix("|reg") || key.hasSuffix("|reg2")
+    }
+
     private func fingerprintContainerSubpaths(_ container: String) -> [(String, String)] {
         var out: [(String, String)] = []
         for d in fingerprintSkeletonDirs {
@@ -4067,7 +4075,9 @@ final class ProfileEngine {
 
         var stamped = 0
         for (key, times) in stampsByKey {
+            let optional = isOptionalFingerprintTimestamp(key)
             guard let path = livePath(forKey: key) else {
+                if optional { continue }
                 log("fingerprint: no live destination for \(key)")
                 failed += 1
                 continue
@@ -4080,9 +4090,11 @@ final class ProfileEngine {
                Int64(after.st_birthtimespec.tv_sec) == times.bs,
                Int64(after.st_mtimespec.tv_sec) == times.ms {
                 stamped += 1
+            } else if optional {
+                log("fingerprint: optional MCM metadata timestamp not replayed for \(path) (rc=\(rc), non-binding)")
             } else {
                 failed += 1
-                log("fingerprint: stamp FAILED for \(path) (rc=\(rc))")
+                log("[GE-FP-002] fingerprint: stamp FAILED for \(path) (rc=\(rc))")
             }
         }
         log("fingerprint: \(stamped) timestamp(s) replayed, \(itunesHandled) iTunesMetadata file(s) handled, \(failed) failure(s)")
@@ -4109,12 +4121,15 @@ final class ProfileEngine {
                 setCount += 1
             } else {
                 failedCount += 1
-                log("fingerprint: fresh stamp FAILED for \(path) (rc=\(rc))")
+                log("[GE-FP-001] fingerprint: fresh stamp FAILED for \(path) (rc=\(rc))")
             }
         }
         for mc in matched {
             stamp(mc.path)
-            for (_, path) in fingerprintContainerSubpaths(mc.path) { stamp(path) }
+            for (suffix, path) in fingerprintContainerSubpaths(mc.path) {
+                if suffix == "reg" || suffix == "reg2" { continue }
+                stamp(path)
+            }
         }
         for (bid, containerDir) in bundleContainerPaths(for: bundleIdentifiers) {
             stamp(containerDir)
@@ -4449,7 +4464,7 @@ final class ProfileEngine {
         guard snapshot.db_file_status == Int32(RC_TCC_FILE_OK),
               snapshot.db_bytes > 0,
               let mainBytes = snapshot.db_data else {
-            log("tcc: tccd snapshot has no usable main image (status=\(snapshot.db_file_status) errno=\(snapshot.db_errno))")
+            log("[GE-TCC-001] tcc: tccd snapshot has no usable main image (status=\(snapshot.db_file_status) errno=\(snapshot.db_errno))")
             return nil
         }
 
@@ -4476,7 +4491,7 @@ final class ProfileEngine {
             guard sqlite3_open_v2(mainURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
                   let db else {
                 if db != nil { sqlite3_close_v2(db) }
-                log("tcc: local tccd snapshot could not be opened")
+                log("[GE-TCC-001] tcc: local tccd snapshot could not be opened")
                 return nil
             }
             defer { sqlite3_close_v2(db) }
@@ -4627,7 +4642,7 @@ final class ProfileEngine {
         // through the read-only tccd snapshot fixes both directions.
         let rows = tccCaptureRows(keywords)
         guard lastTCCOperationSucceeded else {
-            log("tcc: capture failed; destructive reset refused")
+            log("[GE-TCC-001] tcc: capture failed; destructive reset refused")
             return 0
         }
         if let archive, !writeJSONArray(rows, to: "\(archive)/tcc.json") {
@@ -4649,18 +4664,22 @@ final class ProfileEngine {
                     .map { $0.replacingOccurrences(of: "'", with: "''") }
                     .map { "client LIKE '%\($0)%'" }
                     .joined(separator: " OR ")
-                var statements: [String] = []
-                for table in ["access", "clientversions"] {
-                    statements.append("DELETE FROM \"\(table)\" WHERE \(clauses);")
-                }
-                let rc = rc_tcc_exec_sql(statements.joined(separator: "\n"))
+                // tccd's SQL schema only has the access table on this iOS 18.1
+                // release. Deleting clientversions unconditionally made the
+                // whole sqlite3_exec return SQLITE_ERROR (rc=1) even though
+                // the access DELETE had already committed. Keep the primary
+                // statement to access, matching the proven TCC reset path.
+                // The VFS fallback below still conditionally handles both
+                // tables where the schema provides them.
+                let sql = "DELETE FROM access WHERE \(clauses);"
+                let rc = rc_tcc_exec_sql(sql)
                 if rc == 0 {
                     lastTCCOperationSucceeded = true
                     log("tcc: reset via tccd RemoteCall PASS (\(rows.count) row(s) archived)")
                     return rows.count
                 }
                 if rc > 0 {
-                    log("tcc: tccd RemoteCall SQLite error rc=\(rc)")
+                    log("[GE-TCC-003] tcc: tccd RemoteCall SQLite error rc=\(rc)")
                     lastTCCOperationSucceeded = false
                     return 0
                 }
@@ -6403,6 +6422,16 @@ final class ProfileEngine {
                     if count == Int.max {
                         readable = false
                         log("final post-identity reset verification: \(spec.label) became unreadable")
+                    } else if count > 0, let daemon = spec.daemon {
+                        // The explicit reset phase already proved every
+                        // registered Safari/WebKit container empty. cookied and
+                        // its WebKit children recreate cache/state files when
+                        // the identity batch restarts them. Those system-owned
+                        // entries belong to the new identity generation, not
+                        // the saved target app, so classify them as churn just
+                        // like the fixed daemon-owned roots below.
+                        churnResidual += count
+                        log("final post-identity reset verification: \(spec.label) reappeared (\(count) entr\(count == 1 ? "y" : "ies")) — \(daemon) churn, ignored")
                     } else {
                         residual += count
                     }
@@ -6428,7 +6457,7 @@ final class ProfileEngine {
             }
         }
         let empty = readable && residual == 0
-        log("final post-identity system reset verification: \(empty ? "PASS" : "FAIL") (\(residual) residual shared-state entries\(churnResidual > 0 ? ", \(churnResidual) churn reappearance(s) ignored" : ""))")
+        log("[GE-SYS-003] final post-identity system reset verification: \(empty ? "PASS" : "FAIL") (\(residual) residual shared-state entries\(churnResidual > 0 ? ", \(churnResidual) churn reappearance(s) ignored" : ""))")
         return empty
     }
 
@@ -6490,7 +6519,7 @@ final class ProfileEngine {
         var out = ProfileSaveOutcome()
         defer {
             for error in out.errors {
-                log("capture error: \(error)")
+                log("[\(GeckoProfileErrorCode.code(for: error))] capture error: \(error)")
             }
             let elapsed = ProcessInfo.processInfo.systemUptime - operationStarted
             log(String(format: "timing: capture %.3fs", elapsed))
