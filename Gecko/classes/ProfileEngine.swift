@@ -4370,28 +4370,13 @@ final class ProfileEngine {
 
     private let tccPath = "/private/var/mobile/Library/TCC/TCC.db"
 
-    private func tccCaptureRows(_ keywords: [String]) -> [[String: Any]] {
-        lastTCCOperationSucceeded = false
-        var st = stat()
-        guard stat(tccPath, &st) == 0 else {
-            let code = errno
-            if code == ENOENT || code == ENOTDIR {
-                lastTCCOperationSucceeded = true
-                log("tcc: TCC.db is absent")
-            } else {
-                log("tcc: TCC.db lookup failed errno=\(code); not treated as absence")
-            }
-            return []
-        }
-        guard vfs_make_accessible(tccPath, false) == 0 else { return [] }
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(tccPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else { return [] }
-        sqlite3_busy_timeout(db, 8000)
-        defer { sqlite3_close(db) }
-        guard sqliteQuickCheck(db, label: "tcc capture") else { return [] }
+    // Read the archived row shape from an already-open SQLite database. The
+    // caller owns the database and transaction. Used for both the VFS fallback
+    // and a byte-exact snapshot materialized from tccd's own process.
+    private func tccReadRows(_ db: OpaquePointer, keywords: [String]) -> [[String: Any]]? {
         guard sqlite3_exec(db, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else {
             log("tcc: capture snapshot transaction could not start")
-            return []
+            return nil
         }
         let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
         var rows: [[String: Any]] = []
@@ -4440,9 +4425,191 @@ final class ProfileEngine {
         }
         let committed = !failed && sqlite3_exec(db, "COMMIT", nil, nil, nil) == SQLITE_OK
         if !committed { sqlite3_exec(db, "ROLLBACK", nil, nil, nil) }
-        lastTCCOperationSucceeded = committed
         if !committed { log("tcc: capture snapshot transaction failed") }
-        return committed ? rows : []
+        return committed ? rows : nil
+    }
+
+    // Primary capture path. tccd owns TCC.db, so a read-only snapshot through
+    // its RemoteCall context is reliable even when Gecko's sandbox cannot stat
+    // the protected TCC directory. The same primitive already powers the TCC
+    // Dump tool. We materialize the byte-exact database/WAL/SHM copy in our
+    // own temporary directory and query it with SQLite there.
+    private func tccCaptureRowsFromTCCDSnapshot(_ keywords: [String]) -> [[String: Any]]? {
+        var snapshot = rc_tcc_db_snapshot()
+        defer { rc_tcc_db_snapshot_free(&snapshot) }
+        guard snapshot.status == Int32(RC_TCC_PROBE_OK) else {
+            log("tcc: tccd snapshot unavailable status=\(snapshot.status) pid=\(snapshot.target_pid) cleanup=\(snapshot.cleanup_rc)")
+            return nil
+        }
+        if snapshot.db_file_status == Int32(RC_TCC_FILE_ABSENT) {
+            log("tcc: tccd reports TCC.db is absent")
+            return []
+        }
+        guard snapshot.db_file_status == Int32(RC_TCC_FILE_OK),
+              snapshot.db_bytes > 0,
+              let mainBytes = snapshot.db_data else {
+            log("tcc: tccd snapshot has no usable main image (status=\(snapshot.db_file_status) errno=\(snapshot.db_errno))")
+            return nil
+        }
+
+        let workDir = fm.temporaryDirectory.appendingPathComponent("gecko-tcc-\(UUID().uuidString)", isDirectory: true)
+        do {
+            try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: workDir) }
+            let mainURL = workDir.appendingPathComponent("TCC.db")
+            try Data(bytes: mainBytes, count: Int(snapshot.db_bytes)).write(to: mainURL, options: .atomic)
+            if snapshot.wal_file_status == Int32(RC_TCC_FILE_OK),
+               snapshot.wal_bytes > 0, let walBytes = snapshot.wal_data {
+                try Data(bytes: walBytes, count: Int(snapshot.wal_bytes)).write(
+                    to: workDir.appendingPathComponent("TCC.db-wal"), options: .atomic
+                )
+            }
+            if snapshot.shm_file_status == Int32(RC_TCC_FILE_OK),
+               snapshot.shm_bytes > 0, let shmBytes = snapshot.shm_data {
+                try Data(bytes: shmBytes, count: Int(snapshot.shm_bytes)).write(
+                    to: workDir.appendingPathComponent("TCC.db-shm"), options: .atomic
+                )
+            }
+
+            var db: OpaquePointer?
+            guard sqlite3_open_v2(mainURL.path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK,
+                  let db else {
+                if db != nil { sqlite3_close_v2(db) }
+                log("tcc: local tccd snapshot could not be opened")
+                return nil
+            }
+            defer { sqlite3_close_v2(db) }
+            sqlite3_busy_timeout(db, 8000)
+            guard sqlite3_exec(db, "PRAGMA wal_checkpoint(TRUNCATE)", nil, nil, nil) == SQLITE_OK else {
+                log("tcc: local tccd snapshot WAL merge failed")
+                return nil
+            }
+            guard sqliteQuickCheck(db, label: "tcc tccd snapshot") else { return nil }
+            guard let rows = tccReadRows(db, keywords: keywords) else { return nil }
+            log("tcc: tccd read-only snapshot captured \(rows.count) matching row(s)")
+            return rows
+        } catch {
+            log("tcc: tccd snapshot materialization failed: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    // Fallback for older environments where the tccd session is unavailable.
+    // VFS must run BEFORE stat/open: TCC.db is sandbox-protected and a raw
+    // stat() returns EPERM (errno=1), which previously aborted every save
+    // before VFS had a chance to issue the sandbox/vnode grants.
+    private func tccCaptureRowsViaVFS(_ keywords: [String]) -> [[String: Any]] {
+        lastTCCOperationSucceeded = false
+        guard vfs_make_accessible(tccPath, false) == 0 else {
+            log("tcc: VFS read access failed for TCC.db errno=\(errno)")
+            return []
+        }
+        var st = stat()
+        guard stat(tccPath, &st) == 0 else {
+            let code = errno
+            if code == ENOENT || code == ENOTDIR {
+                lastTCCOperationSucceeded = true
+                log("tcc: TCC.db is absent")
+            } else {
+                log("tcc: TCC.db lookup failed after VFS read access errno=\(code); not treated as absence")
+            }
+            return []
+        }
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(tccPath, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_FULLMUTEX, nil) == SQLITE_OK, db != nil else {
+            log("tcc: VFS fallback could not open TCC.db errno=\(errno)")
+            return []
+        }
+        sqlite3_busy_timeout(db, 8000)
+        defer { sqlite3_close(db) }
+        guard sqliteQuickCheck(db, label: "tcc capture") else { return [] }
+        guard let rows = tccReadRows(db, keywords: keywords) else { return [] }
+        lastTCCOperationSucceeded = true
+        return rows
+    }
+
+    private func tccCaptureRows(_ keywords: [String]) -> [[String: Any]] {
+        lastTCCOperationSucceeded = false
+        if let rows = tccCaptureRowsFromTCCDSnapshot(keywords) {
+            lastTCCOperationSucceeded = true
+            return rows
+        }
+        log("tcc: tccd snapshot unavailable; trying VFS read fallback")
+        return tccCaptureRowsViaVFS(keywords)
+    }
+
+    private func tccSQLIdentifier(_ name: String) -> String {
+        "\"" + name.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    // Serialize the exact archived SQLite value as a SQL literal. Blobs are
+    // emitted as hex so arbitrary bytes (csreq etc.) survive untouched.
+    private func tccSQLValue(_ value: Any?) -> String? {
+        guard let encoded = normalizedArchivedSQLiteValue(value),
+              let type = encoded[archivedSQLiteTypeKey] as? String else { return nil }
+        switch type {
+        case "null":
+            return "NULL"
+        case "integer":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String,
+                  let integer = Int64(raw) else { return nil }
+            return String(integer)
+        case "float":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String,
+                  let bits = UInt64(raw) else { return nil }
+            let doubleValue = Double(bitPattern: bits)
+            guard doubleValue.isFinite else { return nil }
+            return String(format: "%.17g", doubleValue)
+        case "text":
+            guard let string = encoded[archivedSQLiteValueKey] as? String,
+                  !string.utf8.contains(0) else { return nil }
+            return "'" + string.replacingOccurrences(of: "'", with: "''") + "'"
+        case "blob":
+            guard let raw = encoded[archivedSQLiteValueKey] as? String,
+                  let data = Data(base64Encoded: raw) else { return nil }
+            return "X'" + data.map { String(format: "%02x", $0) }.joined() + "'"
+        default:
+            return nil
+        }
+    }
+
+    // Primary restore path. The INSERTs execute inside tccd, so a sandbox or
+    // inode-permission failure in Gecko's process cannot block the restore.
+    // The whole set is one explicit transaction; the per-row literals preserve
+    // the archived rowids and SQLite storage classes/types.
+    private func restoreTCCRowsViaTCCDSQL(_ rows: [[String: Any]]) -> Int? {
+        guard !rows.isEmpty else { return 0 }
+        var statements = ["BEGIN IMMEDIATE;"]
+        var seen = Set<String>()
+        for row in rows {
+            guard let table = row["_table"] as? String,
+                  ["access", "clientversions"].contains(table),
+                  let rowid = archivedInt64(row["_rowid"]),
+                  seen.insert("\(table):\(rowid)").inserted else {
+                log("tcc: tccd SQL restore rejected malformed row identity")
+                return nil
+            }
+            let cols = row.keys.filter { $0 != "_table" && $0 != "_rowid" && $0 != "rowid" }.sorted()
+            guard !cols.isEmpty else {
+                log("tcc: tccd SQL restore rejected row with no columns")
+                return nil
+            }
+            var literals = [String(rowid)]
+            for col in cols {
+                guard let literal = tccSQLValue(row[col]) else {
+                    log("tcc: tccd SQL restore could not encode column '\(col)'; using VFS fallback")
+                    return nil
+                }
+                literals.append(literal)
+            }
+            let names = (["rowid"] + cols).map { tccSQLIdentifier($0) }.joined(separator: ", ")
+            statements.append("INSERT INTO \(tccSQLIdentifier(table)) (\(names)) VALUES (\(literals.joined(separator: ", ")));")
+        }
+        statements.append("COMMIT;")
+        let rc = rc_tcc_exec_sql(statements.joined(separator: "\n"))
+        if rc == 0 { return rows.count }
+        log("tcc: tccd SQL restore failed rc=\(rc); trying VFS fallback")
+        return nil
     }
 
     @discardableResult
@@ -4452,49 +4619,11 @@ final class ProfileEngine {
             log("tcc: handling disabled for now — capture/reset skipped (non-binding)")
             return 0
         }
-        lastTCCOperationSucceeded = true
-
-        // Primary path: tccd RemoteCall for the destructive reset. The
-        // capture (read) path still goes through the existing snapshot or
-        // direct machinery; only the reset switches to the RemoteCall.
-        if resetAfterCapture && !keywords.isEmpty {
-            let patterns = keywords.filter { !$0.isEmpty }
-            if !patterns.isEmpty {
-                log("tcc: resetting via tccd RemoteCall (\(patterns.count) pattern(s))")
-                let clauses = patterns
-                    .map { $0.replacingOccurrences(of: "'", with: "''") }
-                    .map { "client LIKE '%\($0)%'" }
-                    .joined(separator: " OR ")
-                let sql = "DELETE FROM access WHERE \(clauses);"
-                let rc = rc_tcc_exec_sql(sql)
-                if rc == 0 {
-                    log("tcc: reset via tccd RemoteCall PASS")
-                    return keywords.count
-                }
-                if rc > 0 {
-                    log("tcc: tccd RemoteCall SQLite error rc=\(rc)")
-                    lastTCCOperationSucceeded = false
-                    return 0
-                }
-                log("tcc: tccd RemoteCall session failed rc=\(rc) — falling back to direct access")
-            }
-        }
-
-        // Legacy fallback: direct database access through vfs_make_accessible
-        var st = stat()
-        guard stat(tccPath, &st) == 0 else {
-            let code = errno
-            if code == ENOENT || code == ENOTDIR {
-                if let archive, !writeJSONArray([], to: "\(archive)/tcc.json") {
-                    lastTCCOperationSucceeded = false
-                }
-                log("tcc: TCC.db absent — nothing to do")
-            } else {
-                lastTCCOperationSucceeded = false
-                log("tcc: TCC.db lookup failed errno=\(code); destructive reset refused")
-            }
-            return 0
-        }
+        lastTCCOperationSucceeded = false
+        // Always capture BEFORE any reset. The previous code reset first via
+        // tccd and returned without archiving; conversely its read-only save
+        // path ran a raw stat(TCC.db) before VFS and failed with EPERM. Going
+        // through the read-only tccd snapshot fixes both directions.
         let rows = tccCaptureRows(keywords)
         guard lastTCCOperationSucceeded else {
             log("tcc: capture failed; destructive reset refused")
@@ -4508,8 +4637,47 @@ final class ProfileEngine {
             log("tcc: captured \(rows.count) row(s), live database left intact")
             return rows.count
         }
+
+        // Primary destructive path: execute the DELETE inside tccd's own
+        // process context, where TCC.db is writable without patching its inode.
+        if !keywords.isEmpty {
+            let patterns = keywords.filter { !$0.isEmpty }
+            if !patterns.isEmpty {
+                log("tcc: resetting via tccd RemoteCall (\(patterns.count) pattern(s))")
+                let clauses = patterns
+                    .map { $0.replacingOccurrences(of: "'", with: "''") }
+                    .map { "client LIKE '%\($0)%'" }
+                    .joined(separator: " OR ")
+                var statements: [String] = []
+                for table in ["access", "clientversions"] {
+                    statements.append("DELETE FROM \"\(table)\" WHERE \(clauses);")
+                }
+                let rc = rc_tcc_exec_sql(statements.joined(separator: "\n"))
+                if rc == 0 {
+                    lastTCCOperationSucceeded = true
+                    log("tcc: reset via tccd RemoteCall PASS (\(rows.count) row(s) archived)")
+                    return rows.count
+                }
+                if rc > 0 {
+                    log("tcc: tccd RemoteCall SQLite error rc=\(rc)")
+                    lastTCCOperationSucceeded = false
+                    return 0
+                }
+                log("tcc: tccd RemoteCall session failed rc=\(rc) — falling back to VFS access")
+            }
+        }
+
+        // Legacy fallback: grant access through VFS BEFORE stat/open. TCC.db
+        // is sandbox-protected and raw stat() returns EPERM without this.
         guard vfs_make_accessible(tccPath, true) == 0 else {
             lastTCCOperationSucceeded = false
+            log("tcc: VFS write access failed for TCC.db errno=\(errno)")
+            return 0
+        }
+        var st = stat()
+        guard stat(tccPath, &st) == 0 else {
+            lastTCCOperationSucceeded = false
+            log("tcc: TCC.db lookup failed after VFS write access errno=\(errno)")
             return 0
         }
         killDaemon("tccd")
@@ -4603,9 +4771,38 @@ final class ProfileEngine {
             lastTCCOperationSucceeded = lastTCCOperationSucceeded && live.isEmpty
             return 0
         }
-        var st = stat()
-        guard stat(tccPath, &st) == 0, vfs_make_accessible(tccPath, true) == 0 else {
+        func canonical(_ values: [[String: Any]]) -> [Data]? {
+            var encoded: [Data] = []
+            for value in values {
+                guard let data = canonicalKeychainRow(value) else { return nil }
+                encoded.append(data)
+            }
+            return encoded.sorted { $0.lexicographicallyPrecedes($1) }
+        }
+
+        // Primary path: restore inside tccd's own context. This is the same
+        // process that owns TCC.db and performs the reset, so it works even
+        // though a raw stat/open from Gecko returns EPERM.
+        if let remoteRestored = restoreTCCRowsViaTCCDSQL(rows) {
+            let actual = tccCaptureRows(keywords)
+            let exact = lastTCCOperationSucceeded && canonical(rows) == canonical(actual)
+            lastTCCOperationSucceeded = exact
+            log("tcc: tccd SQL restored \(remoteRestored)/\(rows.count) row(s), exact verification \(exact ? "PASS" : "FAIL")")
+            return exact ? remoteRestored : 0
+        }
+
+        // VFS fallback: grant access BEFORE stat/open. TCC.db normally denies
+        // raw stat() with EPERM from Gecko's sandbox.
+        lastTCCOperationSucceeded = true
+        guard vfs_make_accessible(tccPath, true) == 0 else {
             lastTCCOperationSucceeded = false
+            log("tcc: VFS write access failed for restore errno=\(errno)")
+            return 0
+        }
+        var st = stat()
+        guard stat(tccPath, &st) == 0 else {
+            lastTCCOperationSucceeded = false
+            log("tcc: TCC.db lookup failed for restore after VFS access errno=\(errno)")
             return 0
         }
         killDaemon("tccd")
@@ -4690,14 +4887,6 @@ final class ProfileEngine {
         killDaemon("tccd")
         usleep(100_000)
         let actual = tccCaptureRows(keywords)
-        func canonical(_ values: [[String: Any]]) -> [Data]? {
-            var encoded: [Data] = []
-            for value in values {
-                guard let data = canonicalKeychainRow(value) else { return nil }
-                encoded.append(data)
-            }
-            return encoded.sorted { $0.lexicographicallyPrecedes($1) }
-        }
         let exact = lastTCCOperationSucceeded && canonical(rows) == canonical(actual)
         lastTCCOperationSucceeded = exact
         log("tcc: restored \(restored)/\(rows.count) row(s), exact verification \(exact ? "PASS" : "FAIL")")
