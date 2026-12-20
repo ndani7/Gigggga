@@ -39,7 +39,7 @@ jobs:
         with:
           name: Gecko-ipa
           path: |
-            build/Gecko.ipa
+            build/Gecko-*.ipa
             build/xcodebuild.log
 
       - name: upload ipa for release
@@ -47,7 +47,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-ipa
-          path: build/Gecko.ipa
+          path: build/Gecko-*.ipa
 
   release:
     if: github.event_name != 'pull_request'
@@ -92,6 +92,6 @@ jobs:
           body: ${{ env.COMMITS }}
           prerelease: true
           files: |
-            build/Gecko.ipa
+            build/Gecko-*.ipa
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

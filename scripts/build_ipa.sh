@@ -14,7 +14,22 @@ cd "$(dirname "$0")/.."
 rm -rf build/
 mkdir -p build
 
+# Every GitHub Actions run gets a distinct home-screen name, bundle identifier,
+# version/build number and IPA filename. A new bundle identifier also lets the
+# build install alongside earlier Gecko builds instead of overwriting them.
+# A local build without Actions metadata falls back to a UTC timestamp.
+BUILD_SERIAL="${GITHUB_RUN_NUMBER:-$(date -u +%s)}"
+COMMIT_SHORT="$(git rev-parse --short HEAD 2>/dev/null || echo local)"
+APP_NAME="Gecko r${BUILD_SERIAL}"
+APP_BUNDLE_ID="com.gecko.gecko.r${BUILD_SERIAL}"
+APP_VERSION="1.0.${BUILD_SERIAL}"
+APP_BUILD="${GITHUB_RUN_NUMBER:-$(date -u +%Y%m%d%H%M%S)}"
+ARTIFACT_NAME="Gecko-r${BUILD_SERIAL}-${COMMIT_SHORT}.ipa"
+
 echo "Build Started!"
+echo "App name: $APP_NAME"
+echo "Bundle ID: $APP_BUNDLE_ID"
+echo "Version: $APP_VERSION ($APP_BUILD)"
 echo
 
 xcodebuild \
@@ -40,8 +55,15 @@ mkdir -p "$PWD/build/Payload"
 cp -R "$APP_PATH" "$PWD/build/Payload/"
 
 # The source Info.plist already carries the required usage descriptions.
-# Keep this idempotent for older checkouts too.
-/usr/bin/plutil -replace UIFileSharingEnabled -bool YES "$PWD/build/Payload/Gecko.app/Info.plist"
+# Keep this idempotent for older checkouts too, then stamp this run's unique
+# user-visible name and identity into the packaged app.
+INFO_PLIST="$PWD/build/Payload/Gecko.app/Info.plist"
+/usr/bin/plutil -replace UIFileSharingEnabled -bool YES "$INFO_PLIST"
+/usr/bin/plutil -replace CFBundleDisplayName -string "$APP_NAME" "$INFO_PLIST"
+/usr/bin/plutil -replace CFBundleName -string "$APP_NAME" "$INFO_PLIST"
+/usr/bin/plutil -replace CFBundleIdentifier -string "$APP_BUNDLE_ID" "$INFO_PLIST"
+/usr/bin/plutil -replace CFBundleShortVersionString -string "$APP_VERSION" "$INFO_PLIST"
+/usr/bin/plutil -replace CFBundleVersion -string "$APP_BUILD" "$INFO_PLIST"
 
 # Remove any stale signature/private entitlements from the archived app and
 # embedded dylibs. The sideloading tool will sign every Mach-O during install.
@@ -54,9 +76,9 @@ fi
 rm -rf "$PWD/build/Payload/Gecko.app/_CodeSignature"
 rm -f "$PWD/build/Payload/Gecko.app/embedded.mobileprovision"
 
-(cd "$PWD/build" && rm -f Gecko.ipa && /usr/bin/zip -qry Gecko.ipa Payload)
+(cd "$PWD/build" && rm -f Gecko*.ipa && /usr/bin/zip -qry "$ARTIFACT_NAME" Payload)
 
 echo
 echo "Build Successful (unsigned, sideload-ready)!"
-echo "IPA at: build/Gecko.ipa"
+echo "IPA at: build/$ARTIFACT_NAME"
 exit 0

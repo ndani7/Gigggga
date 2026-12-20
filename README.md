@@ -39,11 +39,18 @@ arm64e, uploads the complete Xcode log, and publishes the IPA in a GitHub
 release. The workflow runs on GitHub's macOS runner; no Mac is required on the
 developer's computer.
 
-`scripts/build_ipa.sh` writes an **unsigned, sideload-ready** `Gecko.ipa`.
+`scripts/build_ipa.sh` writes an **unsigned, sideload-ready** IPA.
 `Config/Gecko.entitlements` remains in the tree as reference, but is not
 embedded in this IPA: ordinary free/paid Apple provisioning cannot grant the
 private entitlements. Sign the IPA with your own Apple ID using Sideloadly,
 AltStore, SideStore, or a development team in Xcode.
+
+Every build is stamped with its own identity. For GitHub run number `N`, the
+home-screen name is `Gecko rN`, the bundle identifier is
+`com.gecko.gecko.rN`, the version is `1.0.N`, and the artifact is
+`Gecko-rN-<commit>.ipa`. This keeps builds distinguishable and lets a new one
+install alongside earlier builds; each bundle has its own app container, so
+profiles and settings do not carry over between differently named builds.
 
 ## First run
 
