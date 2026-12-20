@@ -4373,7 +4373,8 @@ final class ProfileEngine {
     // Read the archived row shape from an already-open SQLite database. The
     // caller owns the database and transaction. Used for both the VFS fallback
     // and a byte-exact snapshot materialized from tccd's own process.
-    private func tccReadRows(_ db: OpaquePointer, keywords: [String]) -> [[String: Any]]? {
+    private func tccReadRows(_ db: OpaquePointer?, keywords: [String]) -> [[String: Any]]? {
+        guard let db else { return nil }
         guard sqlite3_exec(db, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else {
             log("tcc: capture snapshot transaction could not start")
             return nil
