@@ -10,7 +10,7 @@ closed-source Kameleon app.
 - real RemoteCall / TaskRop stack
 - **Profiles** for identity save, switch and nuke:
   - Hinge, Tinder, Snapchat, Instagram, OKCupid, Reddit
-  - Badoo, Feeld, TikTok, Threads, Vinted, Meta
+  - Badoo, Feeld, TikTok, Threads, Vinted, Meta, Clapper
   - keychain, container, AppGroup, TCC, cookies, MobileGestalt and IDFV handling
 - **Containers** — Kameleon-style cross-app identity groups. A named container maps one saved profile per selected app; you can keep several containers for the same app and switch the whole group. Switching restores each app's saved state and checkpoints the active state first.
 - **Network** tools:

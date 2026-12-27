@@ -54,6 +54,13 @@ enum ProfileTargets {
         ProfileTargetDef(label: "Threads", keywords: ["threads", "barcelona"], groups: ["group.com.burbn.family", "group.com.metaplatforms.family"]),
         ProfileTargetDef(label: "Vinted", keywords: ["vinted"], groups: ["4Y2CNF6C99.com.vinted.keychain-group"]),
         ProfileTargetDef(label: "Meta", keywords: ["facebook", "messenger", "metaplatforms"], groups: ["group.com.facebook.family", "group.com.metaplatforms.family", "group.com.facebook.msysstorage"]),
+        // Clapper: Video, Live, Chat (App Store id1522122685). Match the full
+        // reverse-DNS bundle ID and vendor token rather than the generic word
+        // "video"; "clapper" also covers the localized display name, process
+        // name and any vendor-scoped containers/cookie domains. App Groups
+        // and keychain groups are read from Clapper's signed entitlements at
+        // action time; no guessed group IDs are seeded here.
+        ProfileTargetDef(label: "Clapper", keywords: ["clapper", "newsclapper", "com.newsclapper.video"], groups: []),
     ]
 
     // The built-in list plus every target added from "Your Installed Apps".
